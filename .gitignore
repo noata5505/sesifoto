@@ -1,0 +1,15 @@
+# Rahasia aplikasi (Database Neon, JWT Secret, Midtrans Key)
+.env
+*.env
+
+# Lingkungan virtual Python (otomatis mengabaikan folder venv di dalam BACKEND)
+venv/
+.venv/
+
+# File cache kompilasi otomatis buatan Python
+__pycache__/
+*.py[cod]
+
+# File sampah sistem operasi (Windows / macOS)
+.DS_Store
+Thumbs.db
