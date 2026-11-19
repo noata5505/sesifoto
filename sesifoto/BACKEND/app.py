@@ -21,13 +21,15 @@ load_dotenv()
 
 DATABASE_URL = os.getenv("DATABASE_URL")
 JWT_SECRET = os.getenv("JWT_SECRET_KEY")
-MIDTRANS_SERVER_KEY = os.getenv("MIDTRANS_SERVER_KEY")
+MIDTRANS_SERVER_KEY = os.getenv("MIDTRANS_SERVER_KEY", "").strip()
+MIDTRANS_SIGNATURE_KEY = os.getenv(
+    "MIDTRANS_SIGNATURE_KEY", MIDTRANS_SERVER_KEY).strip()
 
 if not DATABASE_URL or not JWT_SECRET or not MIDTRANS_SERVER_KEY:
     raise RuntimeError(
         "FATAL: DATABASE_URL dan JWT_SECRET_KEY dan MIDTRANS_SERVER_KEY wajib diisi di file .env!")
 
-IS_PRODUCTION = not MIDTRANS_SERVER_KEY.startswith("SB-")
+IS_PRODUCTION = os.getenv("MIDTRANS_IS_PRODUCTION", "false").lower() == "true"
 MIDTRANS_SNAP_URL = (
     "https://app.midtrans.com/snap/v1/transactions"
     if IS_PRODUCTION
@@ -252,7 +254,7 @@ def midtrans_webhook():
     status_transaksi = str(data.get("transaction_status", ""))
     fraud_status = str(data.get("fraud_status", ""))
 
-    bahan_hash = f"{order_id}{status_code}{total_harga}{MIDTRANS_SERVER_KEY}".encode(
+    bahan_hash = f"{order_id}{status_code}{total_harga}{MIDTRANS_SIGNATURE_KEY}".encode(
         "utf-8")
     signature_asli = hashlib.sha512(bahan_hash).hexdigest()
 
@@ -340,6 +342,12 @@ def buat_pesanan(user):
             "message": "Catatan detail pesanan minimal 5 karakter"
         }), 400
 
+    if len(catatan) > 1000:
+        return jsonify({
+            "status": False,
+            "message": "Catatan detail pesanan maksimal 1000 karakter"
+        }), 400
+
     if not link_bahan.startswith(("http://", "https://")):
         return jsonify({
             "status": False,
@@ -397,6 +405,13 @@ def bayar(user, order_id):
             "message": "Pesanan sudah lunas."
         }), 400
 
+    if pesanan.status_pembayaran in ("gagal", "kedaluwarsa") \
+            or pesanan.status_pengerjaan == "dibatalkan":
+        return jsonify({
+            "status": False,
+            "message": "Pesanan sudah dibatalkan atau kedaluwarsa. Silakan buat pesanan baru."
+        }), 400
+
     if pesanan.snap_token and pesanan.redirect_url:
         return jsonify({
             "status": True,
@@ -406,7 +421,7 @@ def bayar(user, order_id):
         }), 200
 
     auth_raw = f"{MIDTRANS_SERVER_KEY}:".encode("utf-8")
-    auth_b64 = base64.b16encode(auth_raw).decode("utf-8")
+    auth_b64 = base64.b64encode(auth_raw).decode("utf-8")
 
     payload_midtrans = {
         "transaction_details": {
@@ -453,6 +468,12 @@ def bayar(user, order_id):
             "message": "Koneksi terputus. Silahkan coba lagi."
         }), 504
 
+    except ValueError:
+        return jsonify({
+            "status": False,
+            "message": "Respons pembayaran tidak valid."
+        }), 502
+
     pesanan.snap_token = hasil["token"]
     pesanan.redirect_url = hasil["redirect_url"]
     db.session.commit()
@@ -481,6 +502,12 @@ def update_status_pesanan(user, order_id):
     if status_baru:
         if status_baru not in status_valid:
             return jsonify({"status": False, "message": "Status pengerjaan tidak valid."}), 400
+        if status_baru in ("antrean", "diproses", "selesai") \
+                and pesanan.status_pembayaran != "lunas":
+            return jsonify({
+                "status": False,
+                "message": "Pesanan belum lunas, tidak bisa diproses."
+            }), 400
         pesanan.status_pengerjaan = status_baru
 
     if link_hasil:
