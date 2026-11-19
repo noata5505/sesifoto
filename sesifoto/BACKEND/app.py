@@ -6,6 +6,7 @@ import os
 import re
 from datetime import datetime, timedelta, timezone
 from functools import wraps
+import requests
 
 import jwt
 from dotenv import load_dotenv
@@ -20,17 +21,24 @@ load_dotenv()
 
 DATABASE_URL = os.getenv("DATABASE_URL")
 JWT_SECRET = os.getenv("JWT_SECRET_KEY")
+MIDTRANS_SERVER_KEY = os.getenv("MIDTRANS_SERVER_KEY")
 
-if not DATABASE_URL or not JWT_SECRET:
+if not DATABASE_URL or not JWT_SECRET or not MIDTRANS_SERVER_KEY:
     raise RuntimeError(
-        "FATAL: DATABASE_URL dan JWT_SECRET_KEY wajib diisi di file .env!")
+        "FATAL: DATABASE_URL dan JWT_SECRET_KEY dan MIDTRANS_SERVER_KEY wajib diisi di file .env!")
+
+IS_PRODUCTION = not MIDTRANS_SERVER_KEY.startswith("SB-")
+MIDTRANS_SNAP_URL = (
+    "https://app.midtrans.com/snap/v1/transactions"
+    if IS_PRODUCTION
+    else "https://app.sandbox.midtrans.com/snap/v1/transactions"
+)
 
 app = Flask(__name__)
 
 app.config["SQLALCHEMY_DATABASE_URI"] = DATABASE_URL
 app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
 
-JWT_SECRET = os.getenv("JWT_SECRET_KEY", "fallback-secret-dev")
 
 CORS(app, resources={
      r"/api/*": {"origins": ["http://127.0.0.1:5500", "http://localhost:5500"]}})
@@ -111,7 +119,7 @@ def wajib_login(f):
                 "status": False,
                 "message": "Sesi telah berakhir!"
             }), 401
-        except jwt.InvalidTokenError:
+        except (jwt.InvalidTokenError, ValueError):
             return jsonify({
                 "status": False,
                 "message": "Token tidak valid."
@@ -232,6 +240,73 @@ def login():
         "user": user.to_dict()
     }), 200
 
+
+@app.route("/api/midtrans/webhook", methods=["POST"])
+def midtrans_webhook():
+    data = request.get_json(silent=True) or {}
+
+    order_id = str(data.get("order_id", ""))
+    status_code = str(data.get("status_code", ""))
+    total_harga = str(data.get("gross_amount", ""))
+    signature_client = str(data.get("signature_key", ""))
+    status_transaksi = str(data.get("transaction_status", ""))
+    fraud_status = str(data.get("fraud_status", ""))
+
+    bahan_hash = f"{order_id}{status_code}{total_harga}{MIDTRANS_SERVER_KEY}".encode(
+        "utf-8")
+    signature_asli = hashlib.sha512(bahan_hash).hexdigest()
+
+    if not hmac.compare_digest(signature_asli, signature_client):
+        return jsonify({
+            "status": False,
+            "message": "Signature tidak valid!"
+        }), 403
+
+    pesanan = Pesanan.query.filter_by(order_id=order_id).first()
+    if not pesanan:
+        return jsonify({
+            "status": False,
+            "message": "Pesanan tidak di temukan."
+        }), 404
+
+    try:
+        if int(float(total_harga)) != pesanan.total_harga:
+            return jsonify({
+                "status": False,
+                "message": "Format tidak valid!"
+            }), 400
+    except ValueError:
+        return jsonify({
+            "status": False,
+            "message": "Format tidak valid!"
+        }), 400
+
+    lunas = (
+        status_transaksi == "settlement"
+        or (status_transaksi == "capture" and fraud_status == "accept")
+    )
+
+    if lunas:
+        stmt = (
+            update(Pesanan)
+            .where(Pesanan.id == pesanan.id, Pesanan.status_pembayaran != "lunas")
+            .values(status_pembayaran="lunas", status_pengerjaan="antrean")
+        )
+        db.session.execute(stmt)
+        db.session.commit()
+
+    elif status_transaksi in ("deny", "cancel", "expire"):
+        if pesanan.status_pembayaran == "belum_bayar":
+            pesanan.status_pembayaran = "gagal" if status_transaksi in (
+                "deny", "cancel") else "kedaluwarsa"
+            pesanan.status_pengerjaan = "dibatalkan"
+            db.session.commit()
+
+    return jsonify({
+        "status": True,
+        "message": "Notifikasi webhook diproses."
+    }), 200
+
 # ======= WAJIB LOGIN ======= #
 
 
@@ -302,11 +377,97 @@ def riwayat_pesanan(user):
         "data": [p.to_dict() for p in daftar]
     }), 200
 
+# ======= PAYMENT GATEWAY (MIDTRANS) ======= #
+
+
+@app.route("/api/pesanan/<order_id>/bayar", methods=["POST"])
+@wajib_login
+def bayar(user, order_id):
+    pesanan = Pesanan.query.filter_by(
+        order_id=order_id, user_id=user.id).first()
+    if not pesanan:
+        return jsonify({
+            "status": False,
+            "message": "Pesanan tidak ditemukan."
+        }), 404
+
+    if pesanan.status_pembayaran == "lunas":
+        return jsonify({
+            "status": False,
+            "message": "Pesanan sudah lunas."
+        }), 400
+
+    if pesanan.snap_token and pesanan.redirect_url:
+        return jsonify({
+            "status": True,
+            "order_id": pesanan.order_id,
+            "snap_token": pesanan.snap_token,
+            "redirect_url": pesanan.redirect_url
+        }), 200
+
+    auth_raw = f"{MIDTRANS_SERVER_KEY}:".encode("utf-8")
+    auth_b64 = base64.b16encode(auth_raw).decode("utf-8")
+
+    payload_midtrans = {
+        "transaction_details": {
+            "order_id": pesanan.order_id,
+            "gross_amount": pesanan.total_harga
+        },
+        "item_details": [
+            {
+                "id": pesanan.jasa.slug,
+                "price": pesanan.total_harga,
+                "quantity": 1,
+                "name": pesanan.jasa.nama[:50]
+            }
+        ],
+        "customer_details": {
+            "first_name": user.nama,
+            "email": user.email
+        }
+    }
+
+    try:
+        res = requests.post(
+            MIDTRANS_SNAP_URL,
+            json=payload_midtrans,
+            headers={
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+                "Authorization": f"Basic {auth_b64}"
+            },
+            timeout=15
+        )
+        hasil = res.json()
+
+        if res.status_code not in (200, 201):
+            return jsonify({
+                "status": False,
+                "message": "Gagal membuat tagihan pembayaran.",
+                "detail": hasil.get("error_messages", [])
+            }), 502
+
+    except requests.RequestException:
+        return jsonify({
+            "status": False,
+            "message": "Koneksi terputus. Silahkan coba lagi."
+        }), 504
+
+    pesanan.snap_token = hasil["token"]
+    pesanan.redirect_url = hasil["redirect_url"]
+    db.session.commit()
+
+    return jsonify({
+        "status": True,
+        "order_id": pesanan.order_id,
+        "snap_token": pesanan.snap_token,
+        "redirect_url": pesanan.redirect_url
+    }), 201
+
 
 @app.route("/api/admin/pesanan/<order_id>", methods=["PATCH"])
 @wajib_admin
 def update_status_pesanan(user, order_id):
-    """Admin memperbarui status pengerjaan dan menaruh link hasil editan."""
     pesanan = Pesanan.query.filter_by(order_id=order_id).first()
     if not pesanan:
         return jsonify({"status": False, "message": "Pesanan tidak ditemukan."}), 404
