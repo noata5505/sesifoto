@@ -1003,7 +1003,7 @@ document.getElementById('to-top').addEventListener('click',function(e){e.prevent
     var a=check(login,'email',re.test(login.elements.email.value.trim()),'Enter a valid email address.');
     var b=check(login,'password',login.elements.password.value.length>0,'Enter your password.');
     if(!(a&&b))return;
-    var btn=login.querySelector('[type=submit]');btn.disabled=true;note(login,'Logging in...');
+    var btn=login.querySelector('[type=submit]');btn.disabled=true;// note(login,'Logging in...'); // hidden to avoid flash
     window.SF_API.fetch('/masuk',{
       method:'POST',
       body:JSON.stringify({email:login.elements.email.value.trim(),password:login.elements.password.value})
@@ -1029,7 +1029,7 @@ document.getElementById('to-top').addEventListener('click',function(e){e.prevent
     if(!/\d/.test(pw))miss.push('a number');
     ok=check(signup,'password',!miss.length,'Password needs '+(miss.length>1?miss.slice(0,-1).join(', ')+' and '+miss[miss.length-1]:miss[0])+'.')&&ok;
     if(!ok)return;
-    var btn=signup.querySelector('[type=submit]');btn.disabled=true;note(signup,'Creating account...');
+    var btn=signup.querySelector('[type=submit]');btn.disabled=true;// note(signup,'Creating account...'); // hidden
     window.SF_API.fetch('/daftar',{
       method:'POST',
       body:JSON.stringify({nama:el.name.value.trim(),email:el.email.value.trim(),password:pw})
