@@ -929,7 +929,12 @@ document.getElementById('to-top').addEventListener('click',function(e){e.prevent
 
 (function(){
   var isLocalLive=(location.protocol==='file:'||((location.hostname==='127.0.0.1'||location.hostname==='localhost')&&location.port==='5500'));
-  var API_BASE=isLocalLive?'http://127.0.0.1:5000/api':'/api';
+  var customBase=(function(){
+    try{
+      return window.SF_API_BASE||localStorage.getItem('sf_api_base')||'';
+    }catch(e){return '';}
+  })();
+  var API_BASE=customBase||(isLocalLive?'http://127.0.0.1:5000/api':'/api');
   function getToken(){try{return localStorage.getItem('sf_token')||'';}catch(e){return '';}}
   function setToken(t){try{if(t){localStorage.setItem('sf_token',t);}else{localStorage.removeItem('sf_token');}}catch(e){}}
   function apiFetch(path,opts){
