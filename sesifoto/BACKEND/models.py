@@ -12,13 +12,20 @@ class User(db.Model):
     email = db.Column(db.String(120), unique=True, nullable=False)
     password_hash = db.Column(db.String(255), nullable=False)
     role = db.Column(db.String(20), nullable=False, default="customer")
+    no_wa = db.Column(db.String(25), nullable=True)
+    created_at = db.Column(
+        db.DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc)
+    )
 
     def to_dict(self):
         return {
             "id": self.id,
             "nama": self.nama,
             "email": self.email,
-            "role": self.role
+            "role": self.role,
+            "no_wa": self.no_wa,
+            "created_at": self.created_at.isoformat() if self.created_at else None
         }
 
 
@@ -73,6 +80,11 @@ class Pesanan(db.Model):
 
     waktu = db.Column(db.DateTime(timezone=True),
                       default=lambda: datetime.now(timezone.utc))
+    updated_at = db.Column(
+        db.DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        onupdate=lambda: datetime.now(timezone.utc)
+    )
 
     user = db.relationship("User", backref="pesanan")
     jasa = db.relationship("Jasa", backref="pesanan")
@@ -82,6 +94,11 @@ class Pesanan(db.Model):
             "id": self.id,
             "order_id": self.order_id,
             "user_id": self.user_id,
+            "pelanggan": {
+                "nama": self.user.nama,
+                "email": self.user.email,
+                "no_wa": self.user.no_wa
+            } if self.user else None,
             "jasa": self.jasa.to_dict() if self.jasa else None,
             "catatan": self.catatan,
             "photos": self.photos or [],
@@ -93,5 +110,22 @@ class Pesanan(db.Model):
             "redirect_url": self.redirect_url,
             "result_url": self.result_url,
             "result_drive_link": self.result_drive_link,
-            "waktu": self.waktu.isoformat() if self.waktu else None
+            "waktu": self.waktu.isoformat() if self.waktu else None,
+            "updated_at": self.updated_at.isoformat() if self.updated_at else None
         }
+
+
+class UploadedFile(db.Model):
+    """Melacak file yang diunggah ke Cloudinary agar file yatim (orphan) bisa dibersihkan."""
+    __tablename__ = "uploaded_files"
+
+    id = db.Column(db.Integer, primary_key=True)
+    public_id = db.Column(db.String(255), unique=True, nullable=False)
+    secure_url = db.Column(db.Text, nullable=False)
+    user_id = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=False)
+    pesanan_id = db.Column(db.Integer, db.ForeignKey("pesanan.id"), nullable=True)
+    tipe = db.Column(db.String(20), nullable=False, default="bahan")
+    created_at = db.Column(
+        db.DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc)
+    )
