@@ -954,7 +954,13 @@ document.getElementById('to-top').addEventListener('click',function(e){e.prevent
 (function(){
   var modal=document.getElementById('auth-modal'),last=null;
   var re=/^[^\s@]+@[^\s@]+\.[^\s@]+$/,login=document.getElementById('form-login'),signup=document.getElementById('form-signup');
-  function mode(m){modal.setAttribute('data-mode',m);note(login,'');note(signup,'');var f=modal.querySelector('.panel[data-for='+m+'] input');if(f)f.focus({preventScroll:true});}
+  function mode(m){
+    modal.setAttribute('data-mode',m);
+    note(login,'');note(signup,'');
+    check(login,'email',true);check(login,'password',true);
+    check(signup,'name',true);check(signup,'email',true);check(signup,'password',true);
+    var f=modal.querySelector('.panel[data-for='+m+'] input');if(f)f.focus({preventScroll:true});
+  }
   function openAuth(m,t){if(modal.hidden){last=t||document.activeElement;modal.hidden=false;document.body.classList.add('modal-open');}mode(m);}
   window.sfOpenAuth=openAuth;
   function closeAuth(){modal.hidden=true;document.body.classList.remove('modal-open');if(last&&last.focus)last.focus();}
@@ -977,7 +983,15 @@ document.getElementById('to-top').addEventListener('click',function(e){e.prevent
   }
   function note(form,t){form.querySelector('.auth-note').textContent=t;}
   [login,signup].forEach(function(f){f.addEventListener('input',function(e){
-    var fl=e.target.closest('.field');if(fl&&fl.classList.contains('err')){check(f,fl.getAttribute('data-field'),true);}
+    var fl=e.target.closest('.field');
+    if(fl&&fl.classList.contains('err')){
+      check(f,fl.getAttribute('data-field'),true);
+      if(f===login){
+        check(login,'email',true);
+        check(login,'password',true);
+        note(login,'');
+      }
+    }
   });});
   login.addEventListener('submit',function(e){
     e.preventDefault();
@@ -993,7 +1007,10 @@ document.getElementById('to-top').addEventListener('click',function(e){e.prevent
       login.reset();note(login,'');closeAuth();
       document.dispatchEvent(new CustomEvent('sf:auth-success',{detail:res.user}));
     }).catch(function(err){
-      note(login,err.message||'Login failed.');
+      note(login,'');
+      var msg=err.message||'Email atau password salah!';
+      check(login,'email',false,'');
+      check(login,'password',false,msg);
     }).finally(function(){btn.disabled=false;});
   });
   signup.addEventListener('submit',function(e){
@@ -1016,7 +1033,13 @@ document.getElementById('to-top').addEventListener('click',function(e){e.prevent
       signup.reset();note(signup,'');closeAuth();
       document.dispatchEvent(new CustomEvent('sf:auth-success',{detail:res.user}));
     }).catch(function(err){
-      note(signup,err.message||'Could not create account.');
+      note(signup,'');
+      var msg=err.message||'Could not create account.';
+      if(/email/i.test(msg)){
+        check(signup,'email',false,msg);
+      } else {
+        note(signup,msg);
+      }
     }).finally(function(){btn.disabled=false;});
   });
 })();
