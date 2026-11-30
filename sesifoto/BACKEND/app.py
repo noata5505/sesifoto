@@ -136,6 +136,10 @@ def create_app(test_config=None):
                 "FATAL: DATABASE_URL, JWT_SECRET_KEY, dan MIDTRANS_SERVER_KEY wajib diisi di file .env!"
             )
 
+        database_url = database_url.strip()
+        if database_url.startswith("postgres://"):
+            database_url = database_url.replace("postgres://", "postgresql://", 1)
+
         init_cloudinary()
 
         is_prod = os.getenv("MIDTRANS_IS_PRODUCTION", "false").lower() == "true"
