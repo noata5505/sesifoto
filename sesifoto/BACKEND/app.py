@@ -139,11 +139,10 @@ def create_app(test_config=None):
         init_cloudinary()
 
         is_prod = os.getenv("MIDTRANS_IS_PRODUCTION", "false").lower() == "true"
-        cors_raw = os.getenv(
-            "CORS_ORIGINS",
-            "http://127.0.0.1:5500,http://localhost:5500,http://127.0.0.1:5000,http://localhost:5000"
-        )
+        cors_raw = os.getenv("CORS_ORIGINS", "*")
         cors_origins = [o.strip() for o in cors_raw.split(",") if o.strip()]
+        if not cors_origins or "*" in cors_origins:
+            cors_origins = "*"
 
         engine_options = {"pool_pre_ping": True, "pool_recycle": 300} if not database_url.startswith("sqlite") else {}
 
@@ -457,10 +456,14 @@ def _register_routes(app):
 
     @app.route("/", methods=["GET"])
     def beranda():
-        frontend_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "FRONTEND"))
-        index_path = os.path.join(frontend_dir, "index.html")
-        if os.path.isfile(index_path):
-            return send_from_directory(frontend_dir, "index.html")
+        possible_dirs = [
+            os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "FRONTEND")),
+            os.path.abspath(os.path.join(os.path.dirname(__file__), "static")),
+            os.path.abspath(os.path.dirname(__file__)),
+        ]
+        for fdir in possible_dirs:
+            if os.path.isfile(os.path.join(fdir, "index.html")):
+                return send_from_directory(fdir, "index.html")
         return jsonify({
             "status": "online",
             "aplikasi": "SESIFOTO API",
