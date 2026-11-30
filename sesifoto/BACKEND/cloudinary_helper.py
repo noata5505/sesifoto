@@ -61,8 +61,9 @@ def validasi_file_gambar(file_storage):
     return True, "Valid"
 
 
-def upload_ke_cloudinary(file_storage, user_id):
-    folder_tujuan = f"sesifoto/bahan/user_{user_id}"
+def upload_ke_cloudinary(file_storage, user_id=None, folder=None):
+    """Unggah gambar tervalidasi ke Cloudinary dan kembalikan metadata URL + public_id."""
+    folder_tujuan = folder or f"sesifoto/bahan/user_{user_id}"
     hasil = cloudinary.uploader.upload(
         file_storage,
         folder=folder_tujuan,
