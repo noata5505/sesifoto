@@ -3,8 +3,8 @@ import cloudinary
 import cloudinary.uploader
 from PIL import Image, UnidentifiedImageError
 
-MAX_FILE_SIZE = 5 * 1024 * 1024  # 5 MB per file
-ALLOWED_MIMES = {"image/jpeg", "image/png", "image/webp"}
+MAX_FILE_SIZE = 10 * 1024 * 1024  # 10 MB per file
+ALLOWED_MIMES = {"image/jpeg", "image/png", "image/webp", "image/heic", "image/heif"}
 ALLOWED_FORMATS = {"JPEG", "PNG", "WEBP"}
 
 

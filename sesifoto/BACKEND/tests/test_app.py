@@ -83,7 +83,7 @@ def test_status_and_jasa_publik(client):
 
     res_jasa = client.get("/api/jasa")
     assert res_jasa.status_code == 200
-    assert len(res_jasa.get_json()["data"]) == 3
+    assert len(res_jasa.get_json()["data"]) == 4
 
 
 def test_auth_profil_password_dan_reset(client):
@@ -162,7 +162,7 @@ def test_pesanan_lifecycle_midtrans_dan_admin(app, client):
     h_user = {"Authorization": f"Bearer {token}"}
 
     res = client.post("/api/pesanan", json={
-        "slug_jasa": "pas-foto",
+        "slug_jasa": "id",
         "catatan": "Background merah ukuran 3x4 ya min",
         "drive_link": "https://drive.google.com/drive/folders/abc"
     }, headers=h_user)
@@ -277,13 +277,76 @@ def test_batal_pesanan_oleh_customer(client):
     h_user = {"Authorization": f"Bearer {token}"}
 
     res = client.post("/api/pesanan", json={
-        "slug_jasa": "pas-foto",
+        "slug_jasa": "id",
         "catatan": "Pesanan batal uji coba",
         "drive_link": "https://drive.google.com/drive/folders/xyz"
     }, headers=h_user)
     order_id = res.get_json()["data"]["order_id"]
 
-    res_batal = client.post(f"/api/pesanan/{order_id}/batal", headers=h_user)
-    assert res_batal.status_code == 200
-    assert res_batal.get_json()["data"]["status_pengerjaan"] == "dibatalkan"
-    assert res_batal.get_json()["data"]["status_pembayaran"] == "gagal"
+    with patch("app.requests.post") as mock_post:
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {"status_code": "200", "transaction_status": "cancel"}
+        mock_post.return_value = mock_resp
+
+        # Simulasikan bahwa pesanan sudah pernah di-charge di midtrans
+        from models import Pesanan, db
+        pesanan = Pesanan.query.filter_by(order_id=order_id).first()
+        pesanan.snap_token = "qris"
+        db.session.commit()
+
+        res_batal = client.post(f"/api/pesanan/{order_id}/batal", headers=h_user)
+        assert res_batal.status_code == 200
+        assert res_batal.get_json()["data"]["status_pengerjaan"] == "dibatalkan"
+        assert res_batal.get_json()["data"]["status_pembayaran"] == "gagal"
+        assert mock_post.called
+        assert "/cancel" in mock_post.call_args[0][0]
+
+
+def test_frontend_qris_pricing_dan_hapus_akun(client):
+    token, _ = _register_and_token(client, email="siti@example.com")
+    h_user = {"Authorization": f"Bearer {token}"}
+
+    res_upd = client.patch("/api/profil", json={"email": "siti.baru@example.com"}, headers=h_user)
+    assert res_upd.status_code == 200
+    assert res_upd.get_json()["user"]["email"] == "siti.baru@example.com"
+
+    res_ord = client.post("/api/pesanan", json={
+        "slug_jasa": "restore",
+        "gaya": "Scratch Removal",
+        "jumlah_foto": 3,
+        "catatan": "",
+        "drive_link": "https://drive.google.com/drive/folders/restore3"
+    }, headers=h_user)
+    assert res_ord.status_code == 201
+    ord_data = res_ord.get_json()["data"]
+    assert ord_data["total_harga"] == 75000
+    assert ord_data["gaya"] == "Scratch Removal"
+    assert ord_data["jumlah_foto"] == 3
+
+    with patch("app.requests.post") as mock_post:
+        mock_resp = MagicMock()
+        mock_resp.status_code = 201
+        mock_resp.json.return_value = {
+            "status_code": "201",
+            "actions": [
+                {"name": "generate-qr-code", "url": "https://api.sandbox.midtrans.com/v2/qris/qr-123/qr-code"}
+            ],
+            "expiry_time": "2026-12-01 12:00:00"
+        }
+        mock_post.return_value = mock_resp
+
+        res_qris = client.post(
+            f"/api/pesanan/{ord_data['order_id']}/bayar",
+            json={"metode": "qris"},
+            headers=h_user
+        )
+        assert res_qris.status_code == 201
+        assert res_qris.get_json()["metode"] == "qris"
+        assert res_qris.get_json()["qr_url"].endswith("/qr-code")
+
+    res_del = client.delete("/api/profil", headers=h_user)
+    assert res_del.status_code == 200
+
+    res_me = client.get("/api/profil", headers=h_user)
+    assert res_me.status_code == 401

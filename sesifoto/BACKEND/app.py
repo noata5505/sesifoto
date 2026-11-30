@@ -15,7 +15,7 @@ import click
 import jwt
 import requests
 from dotenv import load_dotenv
-from flask import Flask, current_app, jsonify, request
+from flask import Flask, current_app, jsonify, request, send_from_directory
 from flask_bcrypt import Bcrypt
 from flask_cors import CORS
 from flask_limiter import Limiter
@@ -47,33 +47,75 @@ limiter = Limiter(
 
 PUBLIC_ID_PATTERN = re.compile(r"^[a-zA-Z0-9_/\-.]+$")
 
+# Harga per foto (IDR) berdasarkan slug jasa dan prefix gaya dari frontend
+HARGA_GAYA_MAP = {
+    "id": {
+        "id photo": 15000,
+        "linkedin & cv": 20000,
+    },
+    "wedding": {
+        "skin retouch": 20000,
+        "color & light": 15000,
+    },
+    "product": {
+        "white background": 15000,
+        "lifestyle background": 20000,
+    },
+    "restore": {
+        "scratch removal": 25000,
+        "fade & color fix": 20000,
+    },
+}
+
+
+def _hitung_harga_satuan(slug_jasa, gaya, default_harga):
+    if not gaya:
+        return default_harga
+    gaya_norm = gaya.strip().lower()
+    mapping = HARGA_GAYA_MAP.get(slug_jasa, {})
+    for prefix, harga in mapping.items():
+        if gaya_norm.startswith(prefix):
+            return harga
+    return default_harga
+
 
 def isi_jasa_awal():
-    if Jasa.query.count() == 0:
-        daftar_jasa = [
-            Jasa(
-                slug="pas-foto",
-                nama="Jasa Pas Foto",
-                deskripsi="Pembuatan dan penyesuaian pas foto.",
-                harga=15000,
-                estimasi_hari=1
-            ),
-            Jasa(
-                slug="request-edit",
-                nama="Jasa Request Edit Foto",
-                deskripsi="Edit foto produk katalog, pre-wedding, atau kebutuhan visual lainnya sesuai tema yang kamu minta.",
-                harga=50000,
-                estimasi_hari=3
-            ),
-            Jasa(
-                slug="restorasi-foto",
-                nama="Jasa Restorasi Foto",
-                deskripsi="Perbaikan foto lama, buram, berjamur, atau sobek menjadi jernih dan tajam kembali.",
-                harga=35000,
-                estimasi_hari=2
-            )
-        ]
-        db.session.add_all(daftar_jasa)
+    daftar_jasa = [
+        Jasa(
+            slug="id",
+            nama="ID & Professional Photos",
+            deskripsi="Pas foto resmi (3x4, 4x6, 2x3) dan foto profil profesional LinkedIn & CV.",
+            harga=15000,
+            estimasi_hari=1
+        ),
+        Jasa(
+            slug="wedding",
+            nama="Wedding Photos",
+            deskripsi="Retouch kulit natural dan penyesuaian warna & cahaya untuk momen spesial.",
+            harga=20000,
+            estimasi_hari=2
+        ),
+        Jasa(
+            slug="product",
+            nama="Product Photos",
+            deskripsi="Cut-out background putih bersih untuk marketplace atau background lifestyle.",
+            harga=15000,
+            estimasi_hari=2
+        ),
+        Jasa(
+            slug="restore",
+            nama="Photo Restoration",
+            deskripsi="Perbaikan foto lama, goresan, noda, dan pemulihan warna yang pudar.",
+            harga=25000,
+            estimasi_hari=2
+        ),
+    ]
+    ditambahkan = False
+    for item in daftar_jasa:
+        if not Jasa.query.filter_by(slug=item.slug).first():
+            db.session.add(item)
+            ditambahkan = True
+    if ditambahkan:
         db.session.commit()
 
 
@@ -99,7 +141,7 @@ def create_app(test_config=None):
         is_prod = os.getenv("MIDTRANS_IS_PRODUCTION", "false").lower() == "true"
         cors_raw = os.getenv(
             "CORS_ORIGINS",
-            "http://127.0.0.1:5500,http://localhost:5500"
+            "http://127.0.0.1:5500,http://localhost:5500,http://127.0.0.1:5000,http://localhost:5000"
         )
         cors_origins = [o.strip() for o in cors_raw.split(",") if o.strip()]
 
@@ -109,7 +151,7 @@ def create_app(test_config=None):
             SQLALCHEMY_DATABASE_URI=database_url,
             SQLALCHEMY_TRACK_MODIFICATIONS=False,
             SQLALCHEMY_ENGINE_OPTIONS=engine_options,
-            MAX_CONTENT_LENGTH=25 * 1024 * 1024,
+            MAX_CONTENT_LENGTH=55 * 1024 * 1024,
             JWT_SECRET_KEY=jwt_secret,
             MIDTRANS_SERVER_KEY=midtrans_server_key,
             MIDTRANS_SIGNATURE_KEY=midtrans_signature_key,
@@ -121,8 +163,8 @@ def create_app(test_config=None):
     else:
         app.config.update(
             SQLALCHEMY_TRACK_MODIFICATIONS=False,
-            MAX_CONTENT_LENGTH=25 * 1024 * 1024,
-            CORS_ORIGINS=["http://127.0.0.1:5500", "http://localhost:5500"],
+            MAX_CONTENT_LENGTH=55 * 1024 * 1024,
+            CORS_ORIGINS=["http://127.0.0.1:5500", "http://localhost:5500", "http://127.0.0.1:5000", "http://localhost:5000"],
             RATELIMIT_ENABLED=False,
             MIDTRANS_IS_PRODUCTION=False,
         )
@@ -138,6 +180,11 @@ def create_app(test_config=None):
         "https://api.midtrans.com/v2"
         if is_prod
         else "https://api.sandbox.midtrans.com/v2"
+    )
+    app.config["MIDTRANS_CORE_URL"] = (
+        "https://api.midtrans.com/v2/charge"
+        if is_prod
+        else "https://api.sandbox.midtrans.com/v2/charge"
     )
 
     CORS(
@@ -276,9 +323,9 @@ def _proses_upload_batch(files, user_id, folder=None, tipe="bahan", pesanan_id=N
     if not files or all(f.filename == "" for f in files):
         return None, ("Tidak ada file foto yang dikirim.", 400)
 
-    if len(files) > 5:
+    if len(files) > 20:
         return None, (
-            "Maksimal 5 file per upload. Untuk puluhan foto mentah, silakan gunakan opsi link Google Drive.",
+            "Maksimal 20 file per upload. Untuk puluhan foto mentah, silakan gunakan opsi link Google Drive.",
             400
         )
 
@@ -392,7 +439,7 @@ def _register_error_handlers(app):
     def file_terlalu_besar(e):
         return jsonify({
             "status": False,
-            "message": "Total ukuran upload melebihi batas maksimal 25 MB dalam satu kali kirim."
+            "message": "Total ukuran upload melebihi batas maksimal 55 MB dalam satu kali kirim."
         }), 413
 
     @app.errorhandler(429)
@@ -407,6 +454,18 @@ def _register_error_handlers(app):
 
 def _register_routes(app):
     # --- PUBLIK --- #
+
+    @app.route("/", methods=["GET"])
+    def beranda():
+        frontend_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "FRONTEND"))
+        index_path = os.path.join(frontend_dir, "index.html")
+        if os.path.isfile(index_path):
+            return send_from_directory(frontend_dir, "index.html")
+        return jsonify({
+            "status": "online",
+            "aplikasi": "SESIFOTO API",
+            "versi": "1.2"
+        }), 200
 
     @app.route("/api/status", methods=["GET"])
     def cekstatus():
@@ -589,6 +648,16 @@ def _register_routes(app):
                 return jsonify({"status": False, "message": "Nama minimal 2 karakter."}), 400
             user.nama = nama
 
+        if "email" in data:
+            email_baru = str(data.get("email", "")).strip().lower()
+            if not re.match(r"^[^\s@]+@[^\s@]+\.[^\s@]+$", email_baru):
+                return jsonify({"status": False, "message": "Format email tidak valid."}), 400
+            if email_baru != user.email:
+                ada = User.query.filter_by(email=email_baru).first()
+                if ada and ada.id != user.id:
+                    return jsonify({"status": False, "message": "Email sudah digunakan akun lain."}), 409
+                user.email = email_baru
+
         if "no_wa" in data:
             no_wa = str(data.get("no_wa") or "").strip() or None
             if no_wa and not re.match(r"^[0-9+\-\s]{8,20}$", no_wa):
@@ -601,6 +670,20 @@ def _register_routes(app):
             "message": "Profil berhasil diperbarui.",
             "user": user.to_dict()
         }), 200
+
+    @app.route("/api/profil", methods=["DELETE"])
+    @wajib_login
+    def hapus_akun(user):
+        file_user = UploadedFile.query.filter_by(user_id=user.id).all()
+        for f in file_user:
+            hapus_dari_cloudinary(f.public_id)
+
+        UploadedFile.query.filter_by(user_id=user.id).delete(synchronize_session=False)
+        Pesanan.query.filter_by(user_id=user.id).delete(synchronize_session=False)
+        db.session.delete(user)
+        db.session.commit()
+
+        return jsonify({"status": True, "message": "Akun dan seluruh riwayat pesanan berhasil dihapus."}), 200
 
     @app.route("/api/password", methods=["PATCH"])
     @wajib_login
@@ -671,6 +754,7 @@ def _register_routes(app):
     def buat_pesanan(user):
         data = request.get_json(silent=True) or {}
         slug_jasa = str(data.get("slug_jasa", "")).strip()
+        gaya = str(data.get("gaya", "")).strip() or None
         catatan = str(data.get("catatan", "")).strip()
         photos = data.get("photos") or []
         drive_link = str(data.get("drive_link", "")).strip() or None
@@ -679,12 +763,16 @@ def _register_routes(app):
         if not jasa:
             return jsonify({"status": False, "message": "Jasa tidak ditemukan atau tidak tersedia."}), 404
 
-        if len(catatan) < 5:
-            return jsonify({"status": False, "message": "Catatan detail pesanan minimal 5 karakter."}), 400
-        if len(catatan) > 1000:
-            return jsonify({"status": False, "message": "Catatan detail pesanan maksimal 1000 karakter."}), 400
+        if gaya and len(gaya) > 120:
+            return jsonify({"status": False, "message": "Gaya pesanan maksimal 120 karakter."}), 400
+        if not gaya and not isinstance(photos, list):
+            return jsonify({"status": False, "message": "Format daftar foto tidak valid."}), 400
         if not isinstance(photos, list):
             return jsonify({"status": False, "message": "Format daftar foto tidak valid."}), 400
+        if len(catatan) > 1000:
+            return jsonify({"status": False, "message": "Catatan detail pesanan maksimal 1000 karakter."}), 400
+        if not gaya and len(photos) == 0 and len(catatan) < 5:
+            return jsonify({"status": False, "message": "Catatan detail pesanan minimal 5 karakter."}), 400
 
         prefix_sah = f"sesifoto/bahan/user_{user.id}/"
         photos_bersih = []
@@ -708,6 +796,18 @@ def _register_routes(app):
                 "message": "Wajib mengunggah minimal 1 foto atau menyertakan link Google Drive."
             }), 400
 
+        try:
+            jumlah_foto = int(data.get("jumlah_foto") or len(photos_bersih) or 1)
+        except (TypeError, ValueError):
+            return jsonify({"status": False, "message": "Jumlah foto tidak valid."}), 400
+        if jumlah_foto < 1 or jumlah_foto > 100:
+            return jsonify({"status": False, "message": "Jumlah foto minimal 1 dan maksimal 100."}), 400
+        if len(photos_bersih) > 0:
+            jumlah_foto = len(photos_bersih)
+
+        harga_satuan = _hitung_harga_satuan(jasa.slug, gaya, jasa.harga)
+        total_harga = harga_satuan * jumlah_foto
+
         kode_acak = uuid.uuid4().hex[:4].upper()
         order_id = f"SESI-{user.id}-{int(datetime.now(timezone.utc).timestamp())}-{kode_acak}"
 
@@ -715,10 +815,12 @@ def _register_routes(app):
             order_id=order_id,
             user_id=user.id,
             jasa_id=jasa.id,
-            catatan=catatan,
+            gaya=gaya,
+            jumlah_foto=jumlah_foto,
+            catatan=catatan or "-",
             photos=photos_bersih,
             drive_link=drive_link,
-            total_harga=jasa.harga
+            total_harga=total_harga
         )
         db.session.add(pesanan_baru)
         db.session.flush()
@@ -791,6 +893,21 @@ def _register_routes(app):
                 "message": "Pesanan yang sudah dibayar, diproses, atau dibatalkan tidak dapat dibatalkan."
             }), 400
 
+        if pesanan.snap_token:
+            try:
+                url_batal = f"{current_app.config['MIDTRANS_API_URL']}/{order_id}/cancel"
+                requests.post(
+                    url_batal,
+                    headers={
+                        "Accept": "application/json",
+                        "Content-Type": "application/json",
+                        "Authorization": _midtrans_auth_header()
+                    },
+                    timeout=10
+                )
+            except Exception:
+                logger.warning("Gagal mengirim pembatalan ke Midtrans untuk order_id=%s", order_id)
+
         pesanan.status_pembayaran = "gagal"
         pesanan.status_pengerjaan = "dibatalkan"
         db.session.commit()
@@ -823,7 +940,85 @@ def _register_routes(app):
                 "message": "Pesanan sudah dibatalkan atau kedaluwarsa. Silakan buat pesanan baru."
             }), 400
 
-        if pesanan.snap_token and pesanan.redirect_url:
+        body = request.get_json(silent=True) or {}
+        metode = str(body.get("metode", "snap")).strip().lower()
+
+        if metode == "qris":
+            if pesanan.snap_token == "qris" and pesanan.redirect_url:
+                return jsonify({
+                    "status": True,
+                    "order_id": pesanan.order_id,
+                    "metode": "qris",
+                    "qr_url": pesanan.redirect_url
+                }), 200
+
+            payload_qris = {
+                "payment_type": "qris",
+                "transaction_details": {
+                    "order_id": pesanan.order_id,
+                    "gross_amount": pesanan.total_harga
+                },
+                "item_details": [
+                    {
+                        "id": pesanan.jasa.slug,
+                        "price": pesanan.total_harga,
+                        "quantity": 1,
+                        "name": pesanan.jasa.nama[:50]
+                    }
+                ],
+                "customer_details": {
+                    "first_name": user.nama,
+                    "email": user.email
+                }
+            }
+
+            try:
+                res = requests.post(
+                    current_app.config["MIDTRANS_CORE_URL"],
+                    json=payload_qris,
+                    headers={
+                        "Accept": "application/json",
+                        "Content-Type": "application/json",
+                        "Authorization": _midtrans_auth_header()
+                    },
+                    timeout=15
+                )
+                hasil = res.json()
+
+                if res.status_code not in (200, 201) or str(hasil.get("status_code", "")) not in ("200", "201", ""):
+                    logger.error("Midtrans Core QRIS error (%s) untuk %s: %s", res.status_code, order_id, hasil)
+                    return jsonify({
+                        "status": False,
+                        "message": hasil.get("status_message") or "Gagal membuat tagihan QRIS.",
+                        "detail": hasil.get("error_messages", [])
+                    }), 502
+
+            except requests.RequestException:
+                logger.exception("Koneksi ke Midtrans Core API gagal untuk order_id=%s", order_id)
+                return jsonify({"status": False, "message": "Koneksi terputus. Silakan coba lagi."}), 504
+            except ValueError:
+                logger.exception("Respons JSON Midtrans Core API tidak valid untuk order_id=%s", order_id)
+                return jsonify({"status": False, "message": "Respons pembayaran tidak valid."}), 502
+
+            actions = hasil.get("actions") or []
+            qr_url = next((a.get("url") for a in actions if a.get("name") == "generate-qr-code"), None)
+            if not qr_url:
+                logger.error("Midtrans Core QRIS tidak mengembalikan generate-qr-code untuk %s: %s", order_id, hasil)
+                return jsonify({"status": False, "message": "QR Code QRIS tidak tersedia dari Midtrans."}), 502
+
+            pesanan.snap_token = "qris"
+            pesanan.redirect_url = qr_url
+            db.session.commit()
+
+            return jsonify({
+                "status": True,
+                "order_id": pesanan.order_id,
+                "metode": "qris",
+                "qr_url": qr_url,
+                "expiry_time": hasil.get("expiry_time")
+            }), 201
+
+        if pesanan.snap_token and pesanan.snap_token != "qris" and pesanan.redirect_url:
             return jsonify({
                 "status": True,
                 "order_id": pesanan.order_id,

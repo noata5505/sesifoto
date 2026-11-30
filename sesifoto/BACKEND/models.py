@@ -59,6 +59,8 @@ class Pesanan(db.Model):
     order_id = db.Column(db.String(64), unique=True, nullable=False)
     user_id = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=False)
     jasa_id = db.Column(db.Integer, db.ForeignKey("jasa.id"), nullable=False)
+    gaya = db.Column(db.String(120), nullable=True)
+    jumlah_foto = db.Column(db.Integer, nullable=False, default=1)
     catatan = db.Column(db.Text, nullable=False)
 
     # Bahan foto dari klien (bisa upload langsung ke Cloudinary, link Drive, atau keduanya)
@@ -100,6 +102,8 @@ class Pesanan(db.Model):
                 "no_wa": self.user.no_wa
             } if self.user else None,
             "jasa": self.jasa.to_dict() if self.jasa else None,
+            "gaya": self.gaya,
+            "jumlah_foto": self.jumlah_foto,
             "catatan": self.catatan,
             "photos": self.photos or [],
             "drive_link": self.drive_link,
