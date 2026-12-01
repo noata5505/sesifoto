@@ -21,7 +21,7 @@ from flask_cors import CORS
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
 from flask_migrate import Migrate
-from sqlalchemy import or_, update
+from sqlalchemy import case, func, or_, update
 
 from cloudinary_helper import (
     hapus_dari_cloudinary,
@@ -50,8 +50,8 @@ PUBLIC_ID_PATTERN = re.compile(r"^[a-zA-Z0-9_/\-.]+$")
 # Harga per foto (IDR) berdasarkan slug jasa dan prefix gaya dari frontend
 HARGA_GAYA_MAP = {
     "id": {
-        "id photo": 15000,
-        "linkedin & cv": 20000,
+        "id photo": 5000,
+        "linkedin & cv": 7000,
     },
     "wedding": {
         "skin retouch": 20000,
@@ -65,6 +65,12 @@ HARGA_GAYA_MAP = {
         "scratch removal": 25000,
         "fade & color fix": 20000,
     },
+}
+
+ADDON_PRICES = {
+    "outfit": {"nama": "Change outfit", "harga": 5000},
+    "hair": {"nama": "Fix hair", "harga": 3000},
+    "makeup": {"nama": "Add makeup", "harga": 5000},
 }
 
 
@@ -84,8 +90,8 @@ def isi_jasa_awal():
         Jasa(
             slug="id",
             nama="ID & Professional Photos",
-            deskripsi="Pas foto resmi (3x4, 4x6, 2x3) dan foto profil profesional LinkedIn & CV.",
-            harga=15000,
+            deskripsi="Pas foto resmi (3:4, 1:1) dan foto profil profesional LinkedIn & CV.",
+            harga=5000,
             estimasi_hari=1
         ),
         Jasa(
@@ -681,11 +687,20 @@ def _register_routes(app):
     @app.route("/api/profil", methods=["DELETE"])
     @wajib_login
     def hapus_akun(user):
-        file_user = UploadedFile.query.filter_by(user_id=user.id).all()
+        pesanan_ids = [p.id for p in Pesanan.query.filter_by(user_id=user.id).all()]
+        if pesanan_ids:
+            kondisi_file = or_(
+                UploadedFile.user_id == user.id,
+                UploadedFile.pesanan_id.in_(pesanan_ids)
+            )
+        else:
+            kondisi_file = UploadedFile.user_id == user.id
+
+        file_user = UploadedFile.query.filter(kondisi_file).all()
         for f in file_user:
             hapus_dari_cloudinary(f.public_id)
 
-        UploadedFile.query.filter_by(user_id=user.id).delete(synchronize_session=False)
+        UploadedFile.query.filter(kondisi_file).delete(synchronize_session=False)
         Pesanan.query.filter_by(user_id=user.id).delete(synchronize_session=False)
         db.session.delete(user)
         db.session.commit()
@@ -762,6 +777,7 @@ def _register_routes(app):
         data = request.get_json(silent=True) or {}
         slug_jasa = str(data.get("slug_jasa", "")).strip()
         gaya = str(data.get("gaya", "")).strip() or None
+        addons_raw = data.get("addons")
         catatan = str(data.get("catatan", "")).strip()
         photos = data.get("photos") or []
         drive_link = str(data.get("drive_link", "")).strip() or None
@@ -776,6 +792,20 @@ def _register_routes(app):
             return jsonify({"status": False, "message": "Format daftar foto tidak valid."}), 400
         if not isinstance(photos, list):
             return jsonify({"status": False, "message": "Format daftar foto tidak valid."}), 400
+
+        addons_unik = []
+        if addons_raw is not None:
+            if not isinstance(addons_raw, list):
+                return jsonify({"status": False, "message": "Format add-ons tidak valid."}), 400
+            for item in addons_raw:
+                k = str(item).strip().lower()
+                if k not in ADDON_PRICES:
+                    return jsonify({"status": False, "message": f"Add-on '{k}' tidak valid."}), 400
+                if k not in addons_unik:
+                    addons_unik.append(k)
+            if addons_unik and jasa.slug != "id":
+                return jsonify({"status": False, "message": "Add-ons hanya tersedia untuk layanan ID & Professional Photos."}), 400
+
         if len(catatan) > 1000:
             return jsonify({"status": False, "message": "Catatan detail pesanan maksimal 1000 karakter."}), 400
         if not gaya and len(photos) == 0 and len(catatan) < 5:
@@ -813,7 +843,8 @@ def _register_routes(app):
             jumlah_foto = len(photos_bersih)
 
         harga_satuan = _hitung_harga_satuan(jasa.slug, gaya, jasa.harga)
-        total_harga = harga_satuan * jumlah_foto
+        harga_addons = sum(ADDON_PRICES[k]["harga"] for k in addons_unik)
+        total_harga = (harga_satuan + harga_addons) * jumlah_foto
 
         kode_acak = uuid.uuid4().hex[:4].upper()
         order_id = f"SESI-{user.id}-{int(datetime.now(timezone.utc).timestamp())}-{kode_acak}"
@@ -1160,6 +1191,7 @@ def _register_routes(app):
         status_bayar = request.args.get("status_pembayaran")
         status_kerja = request.args.get("status_pengerjaan")
         slug_jasa = request.args.get("slug_jasa")
+        email_filter = (request.args.get("email") or "").strip().lower()
         q = (request.args.get("q") or "").strip()
 
         if status_bayar:
@@ -1168,6 +1200,8 @@ def _register_routes(app):
             query = query.filter(Pesanan.status_pengerjaan == status_kerja)
         if slug_jasa:
             query = query.filter(Jasa.slug == slug_jasa)
+        if email_filter:
+            query = query.filter(func.lower(User.email) == email_filter)
         if q:
             like_q = f"%{q}%"
             query = query.filter(
@@ -1258,12 +1292,102 @@ def _register_routes(app):
             pesanan.result_url = hasil_upload[0]["secure_url"]
             db.session.commit()
 
+        db.session.refresh(pesanan)
+
         return jsonify({
             "status": True,
             "message": f"{len(hasil_upload)} file hasil berhasil diunggah.",
             "data": hasil_upload,
             "pesanan": pesanan.to_dict()
         }), 201
+
+    @app.route("/api/admin/upload-hasil/<order_id>", methods=["DELETE"])
+    @wajib_staff
+    def hapus_hasil_pesanan(user, order_id):
+        pesanan = Pesanan.query.filter_by(order_id=order_id).first()
+        if not pesanan:
+            return jsonify({"status": False, "message": "Pesanan tidak ditemukan."}), 404
+
+        data = request.get_json(silent=True) or {}
+        public_id = str(data.get("public_id", "")).strip()
+        if not public_id:
+            return jsonify({"status": False, "message": "Parameter public_id wajib diisi."}), 400
+
+        file_row = UploadedFile.query.filter_by(
+            pesanan_id=pesanan.id,
+            public_id=public_id,
+            tipe="hasil"
+        ).first()
+        if not file_row:
+            return jsonify({"status": False, "message": "File hasil tidak ditemukan pada pesanan ini."}), 404
+
+        hapus_dari_cloudinary(public_id)
+        db.session.delete(file_row)
+        db.session.flush()
+
+        sisa = (
+            UploadedFile.query.filter_by(pesanan_id=pesanan.id, tipe="hasil")
+            .order_by(UploadedFile.id.asc())
+            .all()
+        )
+        pesanan.result_url = sisa[0].secure_url if sisa else None
+        if pesanan.status_pengerjaan == "selesai" and not (pesanan.result_url or pesanan.result_drive_link):
+            pesanan.status_pengerjaan = "diproses"
+
+        db.session.commit()
+        db.session.refresh(pesanan)
+
+        return jsonify({
+            "status": True,
+            "message": "File hasil berhasil dihapus.",
+            "pesanan": pesanan.to_dict()
+        }), 200
+
+    @app.route("/api/admin/akun", methods=["GET"])
+    @wajib_staff
+    def semua_akun_admin(user):
+        q = (request.args.get("q") or "").strip()
+        query = User.query.filter_by(role="customer")
+        if q:
+            like_q = f"%{q}%"
+            query = query.filter(or_(User.nama.ilike(like_q), User.email.ilike(like_q)))
+
+        customers = query.order_by(User.created_at.desc()).all()
+        customer_ids = [c.id for c in customers]
+        stats_map = {}
+        if customer_ids:
+            rows = (
+                db.session.query(
+                    Pesanan.user_id,
+                    func.count(Pesanan.id),
+                    func.coalesce(
+                        func.sum(
+                            case(
+                                (Pesanan.status_pembayaran == "lunas", Pesanan.total_harga),
+                                else_=0
+                            )
+                        ),
+                        0
+                    )
+                )
+                .filter(Pesanan.user_id.in_(customer_ids))
+                .group_by(Pesanan.user_id)
+                .all()
+            )
+            stats_map = {
+                uid: {"total_orders": int(cnt or 0), "total_spent": int(spent or 0)}
+                for uid, cnt, spent in rows
+            }
+
+        hasil = []
+        for c in customers:
+            info = c.to_dict()
+            stat = stats_map.get(c.id, {"total_orders": 0, "total_spent": 0})
+            info["total_orders"] = stat["total_orders"]
+            info["total_spent"] = stat["total_spent"]
+            hasil.append(info)
+
+        return jsonify({"status": True, "data": hasil}), 200
 
     # --- MANAJEMEN JASA & STAFF (KHUSUS ADMIN) --- #
 

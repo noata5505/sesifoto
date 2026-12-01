@@ -90,8 +90,19 @@ class Pesanan(db.Model):
 
     user = db.relationship("User", backref="pesanan")
     jasa = db.relationship("Jasa", backref="pesanan")
+    uploaded_files = db.relationship(
+        "UploadedFile",
+        backref="pesanan",
+        lazy="selectin",
+        order_by="UploadedFile.id.asc()"
+    )
 
     def to_dict(self):
+        result_files = [
+            {"public_id": f.public_id, "secure_url": f.secure_url}
+            for f in (self.uploaded_files or [])
+            if f.tipe == "hasil"
+        ]
         return {
             "id": self.id,
             "order_id": self.order_id,
@@ -113,6 +124,7 @@ class Pesanan(db.Model):
             "snap_token": self.snap_token,
             "redirect_url": self.redirect_url,
             "result_url": self.result_url,
+            "result_files": result_files,
             "result_drive_link": self.result_drive_link,
             "waktu": self.waktu.isoformat() if self.waktu else None,
             "updated_at": self.updated_at.isoformat() if self.updated_at else None

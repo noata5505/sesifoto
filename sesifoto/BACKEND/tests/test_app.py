@@ -350,3 +350,196 @@ def test_frontend_qris_pricing_dan_hapus_akun(client):
 
     res_me = client.get("/api/profil", headers=h_user)
     assert res_me.status_code == 401
+
+
+def test_beranda_serves_single_frontend_index(client):
+    backend_static = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "static", "index.html"))
+    frontend_index = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "FRONTEND", "index.html"))
+    assert not os.path.exists(backend_static)
+    assert os.path.isfile(frontend_index)
+
+    res = client.get("/")
+    assert res.status_code == 200
+    html = res.get_data(as_text=True)
+    assert "<title>Sesi Foto</title>" in html
+    assert "window.SF_API" in html
+    assert "Admin5505" not in html
+    assert "SF_ADMIN" not in html
+
+
+def test_pricing_id_linkedin_dan_addons(client):
+    token, _ = _register_and_token(client, email="addon@example.com")
+    h_user = {"Authorization": f"Bearer {token}"}
+
+    # ID Photo base = 5000
+    res1 = client.post("/api/pesanan", json={
+        "slug_jasa": "id",
+        "gaya": "ID Photo · 3:4 · Red background",
+        "jumlah_foto": 1,
+        "drive_link": "https://drive.google.com/drive/folders/id1"
+    }, headers=h_user)
+    assert res1.status_code == 201
+    assert res1.get_json()["data"]["total_harga"] == 5000
+
+    # ID Photo + Change outfit (5000) + Fix hair (3000) = 13000
+    res2 = client.post("/api/pesanan", json={
+        "slug_jasa": "id",
+        "gaya": "ID Photo · 3:4 · Red background · Change outfit, Fix hair",
+        "addons": ["outfit", "hair", "outfit"],
+        "jumlah_foto": 1,
+        "drive_link": "https://drive.google.com/drive/folders/id2"
+    }, headers=h_user)
+    assert res2.status_code == 201
+    assert res2.get_json()["data"]["total_harga"] == 13000
+
+    # LinkedIn & CV (7000) + Add makeup (5000) = 12000
+    res3 = client.post("/api/pesanan", json={
+        "slug_jasa": "id",
+        "gaya": "LinkedIn & CV · Headshot · 3:4 · White background · Add makeup",
+        "addons": ["makeup"],
+        "jumlah_foto": 1,
+        "drive_link": "https://drive.google.com/drive/folders/id3"
+    }, headers=h_user)
+    assert res3.status_code == 201
+    assert res3.get_json()["data"]["total_harga"] == 12000
+
+    # Invalid add-on
+    res_bad = client.post("/api/pesanan", json={
+        "slug_jasa": "id",
+        "gaya": "ID Photo",
+        "addons": ["unknown"],
+        "drive_link": "https://drive.google.com/drive/folders/id4"
+    }, headers=h_user)
+    assert res_bad.status_code == 400
+
+    # Add-on on wedding service rejected
+    res_bad2 = client.post("/api/pesanan", json={
+        "slug_jasa": "wedding",
+        "gaya": "Skin Retouch",
+        "addons": ["outfit"],
+        "drive_link": "https://drive.google.com/drive/folders/w1"
+    }, headers=h_user)
+    assert res_bad2.status_code == 400
+
+
+def test_admin_result_files_delete_dan_akun_endpoint(app, client):
+    t1, _ = _register_and_token(client, nama="Rina", email="rina@example.com")
+    t2, _ = _register_and_token(client, nama="Dimas", email="dimas@example.com")
+    h1 = {"Authorization": f"Bearer {t1}"}
+    h2 = {"Authorization": f"Bearer {t2}"}
+
+    # Order 1 (Rina) - paid
+    r1 = client.post("/api/pesanan", json={
+        "slug_jasa": "id",
+        "gaya": "ID Photo · 3:4 · Red background · Change outfit",
+        "addons": ["outfit"],
+        "jumlah_foto": 1,
+        "drive_link": "https://drive.google.com/drive/folders/r1"
+    }, headers=h1)
+    assert r1.status_code == 201
+    oid1 = r1.get_json()["data"]["order_id"]
+
+    # Order 2 (Dimas) - stays unpaid
+    r2 = client.post("/api/pesanan", json={
+        "slug_jasa": "wedding",
+        "gaya": "Color & Light",
+        "jumlah_foto": 1,
+        "drive_link": "https://drive.google.com/drive/folders/r2"
+    }, headers=h2)
+    assert r2.status_code == 201
+
+    from models import Pesanan, db
+    with app.app_context():
+        p1 = Pesanan.query.filter_by(order_id=oid1).first()
+        p1.status_pembayaran = "lunas"
+        p1.status_pengerjaan = "antrean"
+        db.session.commit()
+
+    _create_staff(app, "admin@sesifoto.id", role="admin")
+    h_admin = {"Authorization": f"Bearer {_login(client, 'admin@sesifoto.id', 'password123')}"}
+
+    with patch("app.upload_ke_cloudinary") as mock_up:
+        mock_up.side_effect = [
+            {
+                "secure_url": f"https://res.cloudinary.com/demo/image/upload/sesifoto/hasil/{oid1}/res1.png",
+                "public_id": f"sesifoto/hasil/{oid1}/res1"
+            },
+            {
+                "secure_url": f"https://res.cloudinary.com/demo/image/upload/sesifoto/hasil/{oid1}/res2.png",
+                "public_id": f"sesifoto/hasil/{oid1}/res2"
+            }
+        ]
+        res_up = client.post(
+            f"/api/admin/upload-hasil/{oid1}",
+            data={"files": [(_make_image_bytes(), "res1.png", "image/png"), (_make_image_bytes(), "res2.png", "image/png")]},
+            headers=h_admin,
+            content_type="multipart/form-data"
+        )
+        assert res_up.status_code == 201
+        pes = res_up.get_json()["pesanan"]
+        assert len(pes["result_files"]) == 2
+        assert pes["result_url"].endswith("res1.png")
+
+    # Mark order completed
+    res_done = client.patch(f"/api/admin/pesanan/{oid1}", json={"status_pengerjaan": "selesai"}, headers=h_admin)
+    assert res_done.status_code == 200
+    assert res_done.get_json()["data"]["status_pengerjaan"] == "selesai"
+
+    # Delete first result file -> result_url rotates to res2, stays selesai
+    with patch("app.hapus_dari_cloudinary", return_value=True):
+        del1 = client.delete(
+            f"/api/admin/upload-hasil/{oid1}",
+            json={"public_id": f"sesifoto/hasil/{oid1}/res1"},
+            headers=h_admin
+        )
+        assert del1.status_code == 200
+        p_after1 = del1.get_json()["pesanan"]
+        assert len(p_after1["result_files"]) == 1
+        assert p_after1["result_url"].endswith("res2.png")
+        assert p_after1["status_pengerjaan"] == "selesai"
+
+        # Delete second (last) result file -> reverts to diproses
+        del2 = client.delete(
+            f"/api/admin/upload-hasil/{oid1}",
+            json={"public_id": f"sesifoto/hasil/{oid1}/res2"},
+            headers=h_admin
+        )
+        assert del2.status_code == 200
+        p_after2 = del2.get_json()["pesanan"]
+        assert p_after2["result_files"] == []
+        assert p_after2["result_url"] is None
+        assert p_after2["status_pengerjaan"] == "diproses"
+
+    # Check admin accounts endpoint
+    res_ak = client.get("/api/admin/akun", headers=h_admin)
+    assert res_ak.status_code == 200
+    ak_map = {a["email"]: a for a in res_ak.get_json()["data"]}
+    assert ak_map["rina@example.com"]["total_orders"] == 1
+    assert ak_map["rina@example.com"]["total_spent"] == 10000
+    assert ak_map["dimas@example.com"]["total_orders"] == 1
+    assert ak_map["dimas@example.com"]["total_spent"] == 0
+    assert "admin@sesifoto.id" not in ak_map
+
+    # Exact email filter in /api/admin/pesanan
+    res_flt = client.get("/api/admin/pesanan?email=rina@example.com", headers=h_admin)
+    assert res_flt.status_code == 200
+    assert len(res_flt.get_json()["data"]) == 1
+    assert res_flt.get_json()["data"][0]["order_id"] == oid1
+
+    # Re-upload a hasil file and verify customer deletion cleans up admin-uploaded hasil without FK failure
+    with patch("app.upload_ke_cloudinary") as mock_up2:
+        mock_up2.return_value = {
+            "secure_url": f"https://res.cloudinary.com/demo/image/upload/sesifoto/hasil/{oid1}/res3.png",
+            "public_id": f"sesifoto/hasil/{oid1}/res3"
+        }
+        client.post(
+            f"/api/admin/upload-hasil/{oid1}",
+            data={"files": (_make_image_bytes(), "res3.png", "image/png")},
+            headers=h_admin,
+            content_type="multipart/form-data"
+        )
+    with patch("app.hapus_dari_cloudinary", return_value=True) as mock_del_cloud:
+        res_del_cust = client.delete("/api/profil", headers=h1)
+        assert res_del_cust.status_code == 200
+        assert mock_del_cloud.called
+
