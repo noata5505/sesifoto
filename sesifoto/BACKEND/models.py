@@ -59,7 +59,7 @@ class Pesanan(db.Model):
     order_id = db.Column(db.String(64), unique=True, nullable=False)
     user_id = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=False)
     jasa_id = db.Column(db.Integer, db.ForeignKey("jasa.id"), nullable=False)
-    gaya = db.Column(db.String(120), nullable=True)
+    gaya = db.Column(db.String(255), nullable=True)
     jumlah_foto = db.Column(db.Integer, nullable=False, default=1)
     catatan = db.Column(db.Text, nullable=False)
 

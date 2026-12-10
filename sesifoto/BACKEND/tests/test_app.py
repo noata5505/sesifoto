@@ -355,14 +355,20 @@ def test_frontend_qris_pricing_dan_hapus_akun(client):
 def test_beranda_serves_single_frontend_index(client):
     backend_static = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "static", "index.html"))
     frontend_index = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "FRONTEND", "index.html"))
+    legacy_root_html = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", "Rupa Studio.html"))
     assert not os.path.exists(backend_static)
+    assert not os.path.exists(legacy_root_html)
     assert os.path.isfile(frontend_index)
 
     res = client.get("/")
     assert res.status_code == 200
     html = res.get_data(as_text=True)
-    assert "<title>Sesi Foto</title>" in html
+    assert "<title>Rupa Studio</title>" in html
     assert "window.SF_API" in html
+    assert "gsap" in html
+    assert "Lenis" in html
+    assert "of-addnote" in html
+    assert 'id="of-note"' not in html
     assert "Admin5505" not in html
     assert "SF_ADMIN" not in html
 
@@ -403,6 +409,55 @@ def test_pricing_id_linkedin_dan_addons(client):
     assert res3.status_code == 201
     assert res3.get_json()["data"]["total_harga"] == 12000
 
+    # Wedding Full Edit (25000) + wclean (5000) + wcloth (3000) + wbw (2000) = 35000
+    res_wed = client.post("/api/pesanan", json={
+        "slug_jasa": "wedding",
+        "gaya": "Full Edit · Couple · Original size · Remove distractions, Smooth clothing, Black & white copy",
+        "addons": ["wclean", "wcloth", "wbw"],
+        "jumlah_foto": 1,
+        "catatan": "Remove distractions: remove stranger on the left",
+        "drive_link": "https://drive.google.com/drive/folders/w_full"
+    }, headers=h_user)
+    assert res_wed.status_code == 201
+    assert res_wed.get_json()["data"]["total_harga"] == 35000
+    assert "Remove distractions" in res_wed.get_json()["data"]["catatan"]
+
+    # Product Color & Detail Fix (10000) + pshadow (3000) + pclean (3000) = 16000
+    res_prod1 = client.post("/api/pesanan", json={
+        "slug_jasa": "product",
+        "gaya": "Color & Detail Fix · Fashion · Original size · Shadow or reflection, Clean up product",
+        "addons": ["pshadow", "pclean"],
+        "jumlah_foto": 1,
+        "drive_link": "https://drive.google.com/drive/folders/p_detail"
+    }, headers=h_user)
+    assert res_prod1.status_code == 201
+    assert res_prod1.get_json()["data"]["total_harga"] == 16000
+
+    # Product Lifestyle Background (20000) + all 3 addons (9000) = 29000, gaya > 120 chars
+    long_gaya = "Lifestyle Background · Gadget & others · Original size · Soft gradient background · Shadow or reflection, Clean up product, Match real color"
+    assert len(long_gaya) > 120
+    res_prod2 = client.post("/api/pesanan", json={
+        "slug_jasa": "product",
+        "gaya": long_gaya,
+        "addons": ["pshadow", "pclean", "pcolor"],
+        "jumlah_foto": 1,
+        "drive_link": "https://drive.google.com/drive/folders/p_life"
+    }, headers=h_user)
+    assert res_prod2.status_code == 201
+    assert res_prod2.get_json()["data"]["total_harga"] == 29000
+    assert res_prod2.get_json()["data"]["gaya"] == long_gaya
+
+    # Restore Colorize Black & White (25000) + rtorn (5000) + rup (5000) + rcrop (2000) = 37000
+    res_res = client.post("/api/pesanan", json={
+        "slug_jasa": "restore",
+        "gaya": "Colorize Black & White · Heavy damage · A4 print · Rebuild missing parts, Sharpen for print, Straighten & crop",
+        "addons": ["rtorn", "rup", "rcrop"],
+        "jumlah_foto": 1,
+        "drive_link": "https://drive.google.com/drive/folders/res_color"
+    }, headers=h_user)
+    assert res_res.status_code == 201
+    assert res_res.get_json()["data"]["total_harga"] == 37000
+
     # Invalid add-on
     res_bad = client.post("/api/pesanan", json={
         "slug_jasa": "id",
@@ -412,7 +467,7 @@ def test_pricing_id_linkedin_dan_addons(client):
     }, headers=h_user)
     assert res_bad.status_code == 400
 
-    # Add-on on wedding service rejected
+    # Add-on from another service rejected
     res_bad2 = client.post("/api/pesanan", json={
         "slug_jasa": "wedding",
         "gaya": "Skin Retouch",
@@ -420,6 +475,14 @@ def test_pricing_id_linkedin_dan_addons(client):
         "drive_link": "https://drive.google.com/drive/folders/w1"
     }, headers=h_user)
     assert res_bad2.status_code == 400
+
+    res_bad3 = client.post("/api/pesanan", json={
+        "slug_jasa": "product",
+        "gaya": "White Background",
+        "addons": ["wclean"],
+        "drive_link": "https://drive.google.com/drive/folders/p_bad"
+    }, headers=h_user)
+    assert res_bad3.status_code == 400
 
 
 def test_admin_result_files_delete_dan_akun_endpoint(app, client):

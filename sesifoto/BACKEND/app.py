@@ -21,7 +21,7 @@ from flask_cors import CORS
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
 from flask_migrate import Migrate
-from sqlalchemy import case, func, or_, update
+from sqlalchemy import case, func, inspect, or_, text, update
 
 from cloudinary_helper import (
     hapus_dari_cloudinary,
@@ -54,16 +54,19 @@ HARGA_GAYA_MAP = {
         "linkedin & cv": 7000,
     },
     "wedding": {
-        "skin retouch": 20000,
         "color & light": 15000,
+        "skin retouch": 20000,
+        "full edit": 25000,
     },
     "product": {
         "white background": 15000,
         "lifestyle background": 20000,
+        "color & detail fix": 10000,
     },
     "restore": {
-        "scratch removal": 25000,
         "fade & color fix": 20000,
+        "scratch removal": 25000,
+        "colorize black & white": 25000,
     },
 }
 
@@ -71,6 +74,22 @@ ADDON_PRICES = {
     "outfit": {"nama": "Change outfit", "harga": 5000},
     "hair": {"nama": "Fix hair", "harga": 3000},
     "makeup": {"nama": "Add makeup", "harga": 5000},
+    "wclean": {"nama": "Remove distractions", "harga": 5000},
+    "wcloth": {"nama": "Smooth clothing", "harga": 3000},
+    "wbw": {"nama": "Black & white copy", "harga": 2000},
+    "pshadow": {"nama": "Shadow or reflection", "harga": 3000},
+    "pclean": {"nama": "Clean up product", "harga": 3000},
+    "pcolor": {"nama": "Match real color", "harga": 3000},
+    "rtorn": {"nama": "Rebuild missing parts", "harga": 5000},
+    "rup": {"nama": "Sharpen for print", "harga": 5000},
+    "rcrop": {"nama": "Straighten & crop", "harga": 2000},
+}
+
+SERVICE_ADDONS = {
+    "id": {"outfit", "hair", "makeup"},
+    "wedding": {"wclean", "wcloth", "wbw"},
+    "product": {"pshadow", "pclean", "pcolor"},
+    "restore": {"rtorn", "rup", "rcrop"},
 }
 
 
@@ -85,6 +104,25 @@ def _hitung_harga_satuan(slug_jasa, gaya, default_harga):
     return default_harga
 
 
+def _pastikan_skema_db():
+    """Sinkronkan perubahan skema kolom secara idempoten saat startup."""
+    try:
+        if db.engine.dialect.name == "postgresql":
+            insp = inspect(db.engine)
+            if "pesanan" in insp.get_table_names():
+                cols = {c["name"]: c for c in insp.get_columns("pesanan")}
+                gaya_col = cols.get("gaya")
+                length = getattr(gaya_col["type"], "length", None) if gaya_col else None
+                if length is not None and length < 255:
+                    db.session.execute(
+                        text("ALTER TABLE pesanan ALTER COLUMN gaya TYPE VARCHAR(255)")
+                    )
+                    db.session.commit()
+    except Exception as exc:
+        db.session.rollback()
+        logger.warning("Gagal menyinkronkan skema kolom pesanan.gaya: %s", exc)
+
+
 def isi_jasa_awal():
     daftar_jasa = [
         Jasa(
@@ -97,31 +135,36 @@ def isi_jasa_awal():
         Jasa(
             slug="wedding",
             nama="Wedding Photos",
-            deskripsi="Retouch kulit natural dan penyesuaian warna & cahaya untuk momen spesial.",
-            harga=20000,
+            deskripsi="Penyesuaian warna & cahaya, skin retouch natural, atau full edit untuk momen spesial.",
+            harga=15000,
             estimasi_hari=2
         ),
         Jasa(
             slug="product",
             nama="Product Photos",
-            deskripsi="Cut-out background putih bersih untuk marketplace atau background lifestyle.",
-            harga=15000,
+            deskripsi="Background putih bersih untuk marketplace, background lifestyle, atau perbaikan warna & detail.",
+            harga=10000,
             estimasi_hari=2
         ),
         Jasa(
             slug="restore",
             nama="Photo Restoration",
-            deskripsi="Perbaikan foto lama, goresan, noda, dan pemulihan warna yang pudar.",
-            harga=25000,
+            deskripsi="Perbaikan foto lama, goresan, noda, pemulihan warna, dan pewarnaan foto hitam putih.",
+            harga=20000,
             estimasi_hari=2
         ),
     ]
-    ditambahkan = False
+    old_defaults = {"wedding": 20000, "product": 15000, "restore": 25000}
+    diubah = False
     for item in daftar_jasa:
-        if not Jasa.query.filter_by(slug=item.slug).first():
+        existing = Jasa.query.filter_by(slug=item.slug).first()
+        if not existing:
             db.session.add(item)
-            ditambahkan = True
-    if ditambahkan:
+            diubah = True
+        elif existing.harga == old_defaults.get(item.slug):
+            existing.harga = item.harga
+            diubah = True
+    if diubah:
         db.session.commit()
 
 
@@ -215,6 +258,7 @@ def create_app(test_config=None):
     if app.config.get("AUTO_CREATE_DB", test_config is None):
         with app.app_context():
             db.create_all()
+            _pastikan_skema_db()
             isi_jasa_awal()
 
     _register_error_handlers(app)
@@ -786,8 +830,8 @@ def _register_routes(app):
         if not jasa:
             return jsonify({"status": False, "message": "Jasa tidak ditemukan atau tidak tersedia."}), 404
 
-        if gaya and len(gaya) > 120:
-            return jsonify({"status": False, "message": "Gaya pesanan maksimal 120 karakter."}), 400
+        if gaya and len(gaya) > 255:
+            return jsonify({"status": False, "message": "Gaya pesanan maksimal 255 karakter."}), 400
         if not gaya and not isinstance(photos, list):
             return jsonify({"status": False, "message": "Format daftar foto tidak valid."}), 400
         if not isinstance(photos, list):
@@ -797,14 +841,15 @@ def _register_routes(app):
         if addons_raw is not None:
             if not isinstance(addons_raw, list):
                 return jsonify({"status": False, "message": "Format add-ons tidak valid."}), 400
+            allowed_addons = SERVICE_ADDONS.get(jasa.slug, set())
             for item in addons_raw:
                 k = str(item).strip().lower()
                 if k not in ADDON_PRICES:
                     return jsonify({"status": False, "message": f"Add-on '{k}' tidak valid."}), 400
+                if k not in allowed_addons:
+                    return jsonify({"status": False, "message": f"Add-on '{k}' tidak tersedia untuk layanan ini."}), 400
                 if k not in addons_unik:
                     addons_unik.append(k)
-            if addons_unik and jasa.slug != "id":
-                return jsonify({"status": False, "message": "Add-ons hanya tersedia untuk layanan ID & Professional Photos."}), 400
 
         if len(catatan) > 1000:
             return jsonify({"status": False, "message": "Catatan detail pesanan maksimal 1000 karakter."}), 400
