@@ -22,6 +22,16 @@ def _make_image_bytes(fmt="PNG"):
     return buf
 
 
+def _make_heic_bytes():
+    import pillow_heif
+    pillow_heif.register_heif_opener()
+    buf = io.BytesIO()
+    img = Image.new("RGB", (16, 16), color="blue")
+    img.save(buf, format="HEIF")
+    buf.seek(0)
+    return buf
+
+
 @pytest.fixture
 def app():
     test_app = create_app({
@@ -45,7 +55,7 @@ def client(app):
     return app.test_client()
 
 
-def _register_and_token(client, nama="Budi", email="budi@example.com", password="password123", no_wa="081234567890"):
+def _register_and_token(client, nama="Budi", email="budi@example.com", password="Password123", no_wa="081234567890"):
     res = client.post("/api/daftar", json={
         "nama": nama,
         "email": email,
@@ -56,7 +66,7 @@ def _register_and_token(client, nama="Budi", email="budi@example.com", password=
     return res.get_json()["token"], res.get_json()["user"]
 
 
-def _create_staff(app, email, role="admin", password="password123"):
+def _create_staff(app, email, role="admin", password="Password123"):
     from app import bcrypt
     with app.app_context():
         u = User(
@@ -76,17 +86,46 @@ def _login(client, email, password):
     return res.get_json()["token"]
 
 
-def test_status_and_jasa_publik(client):
+def test_status_and_jasa_publik(app, client):
     res = client.get("/api/status")
     assert res.status_code == 200
-    assert res.get_json()["status"] == "online"
+    body = res.get_json()
+    assert body["status"] == "online"
+    assert body["aplikasi"] == "Rupa Studio API"
 
     res_jasa = client.get("/api/jasa")
     assert res_jasa.status_code == 200
-    assert len(res_jasa.get_json()["data"]) == 4
+    jasa_list = res_jasa.get_json()["data"]
+    assert len(jasa_list) == 4
+    for item in jasa_list:
+        assert "Pas foto" not in item["deskripsi"]
+        assert "Penyesuaian" not in item["deskripsi"]
+        assert "Perbaikan" not in item["deskripsi"]
+
+    # Verify legacy Indonesian seed rows get upgraded on startup seed sync
+    from models import Jasa
+    with app.app_context():
+        wed = Jasa.query.filter_by(slug="wedding").first()
+        wed.harga = 20000
+        wed.deskripsi = "Retouch kulit natural dan penyesuaian warna & cahaya untuk momen spesial."
+        db.session.commit()
+        isi_jasa_awal()
+        db.session.refresh(wed)
+        assert wed.harga == 15000
+        assert "Color & light" in wed.deskripsi
 
 
 def test_auth_profil_password_dan_reset(client):
+    # Weak passwords rejected at signup
+    for weak_pw in ("short1A", "lowercase123", "NoDigitsHere"):
+        res_weak = client.post("/api/daftar", json={
+            "nama": "Weak User",
+            "email": "weak@example.com",
+            "password": weak_pw
+        })
+        assert res_weak.status_code == 400
+        assert "Password needs" in res_weak.get_json()["message"]
+
     token, user = _register_and_token(client)
     headers = {"Authorization": f"Bearer {token}"}
 
@@ -95,20 +134,27 @@ def test_auth_profil_password_dan_reset(client):
     assert res.get_json()["user"]["nama"] == "Budi Santoso"
     assert res.get_json()["user"]["no_wa"] == "+628123456789"
 
-    res = client.patch("/api/password", json={"password_lama": "salah", "password_baru": "baru12345"}, headers=headers)
+    res = client.patch("/api/password", json={"password_lama": "wrongpass", "password_baru": "Baru12345"}, headers=headers)
     assert res.status_code == 400
 
-    res = client.patch("/api/password", json={"password_lama": "password123", "password_baru": "baru12345"}, headers=headers)
+    res_weak_chg = client.patch("/api/password", json={"password_lama": "Password123", "password_baru": "baru12345"}, headers=headers)
+    assert res_weak_chg.status_code == 400
+    assert "New password needs" in res_weak_chg.get_json()["message"]
+
+    res = client.patch("/api/password", json={"password_lama": "Password123", "password_baru": "Baru12345"}, headers=headers)
     assert res.status_code == 200
 
     res = client.post("/api/lupa-password", json={"email": user["email"]})
     assert res.status_code == 200
     reset_token = res.get_json()["reset_token"]
 
-    res = client.post("/api/reset-password", json={"token": reset_token, "password_baru": "reset12345"})
+    res_weak_rst = client.post("/api/reset-password", json={"token": reset_token, "password_baru": "reset12345"})
+    assert res_weak_rst.status_code == 400
+
+    res = client.post("/api/reset-password", json={"token": reset_token, "password_baru": "Reset12345"})
     assert res.status_code == 200
 
-    assert _login(client, user["email"], "reset12345")
+    assert _login(client, user["email"], "Reset12345")
 
 
 def test_upload_validasi_idor_dan_cleanup(app, client):
@@ -146,7 +192,7 @@ def test_upload_validasi_idor_dan_cleanup(app, client):
     assert res.status_code == 403
 
     _create_staff(app, "admin@sesifoto.id", role="admin")
-    admin_token = _login(client, "admin@sesifoto.id", "password123")
+    admin_token = _login(client, "admin@sesifoto.id", "Password123")
     with patch("app.hapus_dari_cloudinary", return_value=True):
         res = client.post(
             "/api/admin/cleanup-uploads",
@@ -155,6 +201,54 @@ def test_upload_validasi_idor_dan_cleanup(app, client):
         )
         assert res.status_code == 200
         assert res.get_json()["deleted_count"] == 1
+
+
+def test_upload_heic_dan_validasi_10mb(client):
+    token, user = _register_and_token(client, email="heic@example.com")
+    headers = {"Authorization": f"Bearer {token}"}
+
+    # Spoofed .heic must fail binary verification
+    res_fake = client.post(
+        "/api/upload",
+        data={"files": (io.BytesIO(b"not a real heic"), "fake.heic", "application/octet-stream")},
+        headers=headers,
+        content_type="multipart/form-data"
+    )
+    assert res_fake.status_code == 400
+
+    # Oversized (> 10 MB) file must report 10 MB limit in English
+    oversized = io.BytesIO(b"x" * (10 * 1024 * 1024 + 1))
+    res_big = client.post(
+        "/api/upload",
+        data={"files": (oversized, "huge.jpg", "image/jpeg")},
+        headers=headers,
+        content_type="multipart/form-data"
+    )
+    assert res_big.status_code == 400
+    assert "10 MB" in res_big.get_json()["message"]
+
+    # Valid HEIC with generic browser MIME must validate and convert to JPEG before Cloudinary upload
+    captured = {}
+
+    def _fake_cloud_upload(stream, **kwargs):
+        data = stream.read()
+        captured["bytes"] = data
+        captured["kwargs"] = kwargs
+        return {
+            "secure_url": f"https://res.cloudinary.com/demo/image/upload/sesifoto/bahan/user_{user['id']}/heic.jpg",
+            "public_id": f"sesifoto/bahan/user_{user['id']}/heic"
+        }
+
+    with patch("cloudinary_helper.cloudinary.uploader.upload", side_effect=_fake_cloud_upload):
+        res_heic = client.post(
+            "/api/upload",
+            data={"files": (_make_heic_bytes(), "iphone_photo.HEIC", "application/octet-stream")},
+            headers=headers,
+            content_type="multipart/form-data"
+        )
+        assert res_heic.status_code == 201
+        reopened = Image.open(io.BytesIO(captured["bytes"]))
+        assert reopened.format == "JPEG"
 
 
 def test_pesanan_lifecycle_midtrans_dan_admin(app, client):
@@ -221,8 +315,8 @@ def test_pesanan_lifecycle_midtrans_dan_admin(app, client):
 
     _create_staff(app, "admin@sesifoto.id", role="admin")
     _create_staff(app, "editor@sesifoto.id", role="editor")
-    h_admin = {"Authorization": f"Bearer {_login(client, 'admin@sesifoto.id', 'password123')}"}
-    h_editor = {"Authorization": f"Bearer {_login(client, 'editor@sesifoto.id', 'password123')}"}
+    h_admin = {"Authorization": f"Bearer {_login(client, 'admin@sesifoto.id', 'Password123')}"}
+    h_editor = {"Authorization": f"Bearer {_login(client, 'editor@sesifoto.id', 'Password123')}"}
 
     res_list = client.get(f"/api/admin/pesanan?q={order_id}", headers=h_editor)
     assert res_list.status_code == 200
@@ -363,14 +457,22 @@ def test_beranda_serves_single_frontend_index(client):
     res = client.get("/")
     assert res.status_code == 200
     html = res.get_data(as_text=True)
+    assert html.lower().count("<!doctype") == 1
+    assert html.lower().count("</html>") == 1
     assert "<title>Rupa Studio</title>" in html
     assert "window.SF_API" in html
+    assert "window.__lenis" in html
+    assert "__sfTopReset" in html
+    assert 'href="#services"' in html
+    assert 'mailto:kel3digtent@gmail.com' in html
     assert "gsap" in html
     assert "Lenis" in html
     assert "of-addnote" in html
     assert 'id="of-note"' not in html
     assert "Admin5505" not in html
     assert "SF_ADMIN" not in html
+    assert "claude.use" not in html
+    assert "Email atau password salah" not in html
 
 
 def test_pricing_id_linkedin_dan_addons(client):
@@ -519,7 +621,7 @@ def test_admin_result_files_delete_dan_akun_endpoint(app, client):
         db.session.commit()
 
     _create_staff(app, "admin@sesifoto.id", role="admin")
-    h_admin = {"Authorization": f"Bearer {_login(client, 'admin@sesifoto.id', 'password123')}"}
+    h_admin = {"Authorization": f"Bearer {_login(client, 'admin@sesifoto.id', 'Password123')}"}
 
     with patch("app.upload_ke_cloudinary") as mock_up:
         mock_up.side_effect = [

@@ -35,7 +35,7 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s"
 )
-logger = logging.getLogger("sesifoto")
+logger = logging.getLogger("rupastudio")
 
 bcrypt = Bcrypt()
 migrate = Migrate()
@@ -47,7 +47,7 @@ limiter = Limiter(
 
 PUBLIC_ID_PATTERN = re.compile(r"^[a-zA-Z0-9_/\-.]+$")
 
-# Harga per foto (IDR) berdasarkan slug jasa dan prefix gaya dari frontend
+# Price per photo (IDR) keyed by service slug and frontend style prefix
 HARGA_GAYA_MAP = {
     "id": {
         "id photo": 5000,
@@ -92,6 +92,24 @@ SERVICE_ADDONS = {
     "restore": {"rtorn", "rup", "rcrop"},
 }
 
+LEGACY_SERVICE_DESCRIPTIONS = {
+    "id": {
+        "Pas foto resmi (3:4, 1:1) dan foto profil profesional LinkedIn & CV.",
+    },
+    "wedding": {
+        "Retouch kulit natural dan penyesuaian warna & cahaya untuk momen spesial.",
+        "Penyesuaian warna & cahaya, skin retouch natural, atau full edit untuk momen spesial.",
+    },
+    "product": {
+        "Cut-out background putih bersih untuk marketplace atau background lifestyle.",
+        "Background putih bersih untuk marketplace, background lifestyle, atau perbaikan warna & detail.",
+    },
+    "restore": {
+        "Perbaikan foto lama, goresan, noda, dan pemulihan warna yang pudar.",
+        "Perbaikan foto lama, goresan, noda, pemulihan warna, dan pewarnaan foto hitam putih.",
+    },
+}
+
 
 def _hitung_harga_satuan(slug_jasa, gaya, default_harga):
     if not gaya:
@@ -104,8 +122,26 @@ def _hitung_harga_satuan(slug_jasa, gaya, default_harga):
     return default_harga
 
 
+def _validasi_password_kuat(password, label="Password"):
+    missing = []
+    if len(password) < 8:
+        missing.append("at least 8 characters")
+    if not re.search(r"[A-Z]", password):
+        missing.append("an uppercase letter")
+    if not re.search(r"\d", password):
+        missing.append("a number")
+    if not missing:
+        return None
+    joined = (
+        ", ".join(missing[:-1]) + " and " + missing[-1]
+        if len(missing) > 1
+        else missing[0]
+    )
+    return f"{label} needs {joined}."
+
+
 def _pastikan_skema_db():
-    """Sinkronkan perubahan skema kolom secara idempoten saat startup."""
+    """Synchronize column schema changes idempotently on startup."""
     try:
         if db.engine.dialect.name == "postgresql":
             insp = inspect(db.engine)
@@ -120,7 +156,7 @@ def _pastikan_skema_db():
                     db.session.commit()
     except Exception as exc:
         db.session.rollback()
-        logger.warning("Gagal menyinkronkan skema kolom pesanan.gaya: %s", exc)
+        logger.warning("Failed to synchronize pesanan.gaya schema: %s", exc)
 
 
 def isi_jasa_awal():
@@ -128,28 +164,28 @@ def isi_jasa_awal():
         Jasa(
             slug="id",
             nama="ID & Professional Photos",
-            deskripsi="Pas foto resmi (3:4, 1:1) dan foto profil profesional LinkedIn & CV.",
+            deskripsi="Official ID photos (3:4, 1:1) and sharp LinkedIn & CV profile portraits.",
             harga=5000,
             estimasi_hari=1
         ),
         Jasa(
             slug="wedding",
             nama="Wedding Photos",
-            deskripsi="Penyesuaian warna & cahaya, skin retouch natural, atau full edit untuk momen spesial.",
+            deskripsi="Color & light balance, natural skin retouch, or full edit for your special moments.",
             harga=15000,
             estimasi_hari=2
         ),
         Jasa(
             slug="product",
             nama="Product Photos",
-            deskripsi="Background putih bersih untuk marketplace, background lifestyle, atau perbaikan warna & detail.",
+            deskripsi="Clean white backgrounds for marketplaces, styled lifestyle scenes, or color & detail fixes.",
             harga=10000,
             estimasi_hari=2
         ),
         Jasa(
             slug="restore",
             nama="Photo Restoration",
-            deskripsi="Perbaikan foto lama, goresan, noda, pemulihan warna, dan pewarnaan foto hitam putih.",
+            deskripsi="Restore faded colors, remove scratches and dust, or colorize black & white photos.",
             harga=20000,
             estimasi_hari=2
         ),
@@ -161,9 +197,13 @@ def isi_jasa_awal():
         if not existing:
             db.session.add(item)
             diubah = True
-        elif existing.harga == old_defaults.get(item.slug):
-            existing.harga = item.harga
-            diubah = True
+        else:
+            if existing.harga == old_defaults.get(item.slug):
+                existing.harga = item.harga
+                diubah = True
+            if existing.deskripsi in LEGACY_SERVICE_DESCRIPTIONS.get(item.slug, set()):
+                existing.deskripsi = item.deskripsi
+                diubah = True
     if diubah:
         db.session.commit()
 
@@ -182,7 +222,7 @@ def create_app(test_config=None):
 
         if not database_url or not jwt_secret or not midtrans_server_key:
             raise RuntimeError(
-                "FATAL: DATABASE_URL, JWT_SECRET_KEY, dan MIDTRANS_SERVER_KEY wajib diisi di file .env!"
+                "FATAL: DATABASE_URL, JWT_SECRET_KEY, and MIDTRANS_SERVER_KEY must be set in .env!"
             )
 
         database_url = database_url.strip()
@@ -268,7 +308,7 @@ def create_app(test_config=None):
     return app
 
 
-# ======= HELPER AUTH, VALIDASI, MIDTRANS, PAGINASI ======= #
+# ======= HELPER AUTH, VALIDATION, MIDTRANS, PAGINATION ======= #
 
 def _buat_token(user_id, purpose="auth", hours=24):
     payload = {
@@ -296,15 +336,15 @@ def _kirim_email_reset(email_tujuan, reset_token):
     smtp_from = os.getenv("SMTP_FROM", smtp_user).strip()
 
     if not smtp_host or not smtp_user or not smtp_pass:
-        logger.info("SMTP tidak dikonfigurasi. Token reset untuk %s: %s", email_tujuan, reset_token)
+        logger.info("SMTP is not configured. Reset token for %s: %s", email_tujuan, reset_token)
         return False
 
     msg = EmailMessage()
-    msg["Subject"] = "Reset Password Akun SESIFOTO"
+    msg["Subject"] = "Reset Your Rupa Studio Password"
     msg["From"] = smtp_from
     msg["To"] = email_tujuan
     msg.set_content(
-        f"Gunakan token berikut untuk mereset password Anda (berlaku 15 menit):\n\n{reset_token}"
+        f"Use the token below to reset your Rupa Studio password (valid for 15 minutes):\n\n{reset_token}"
     )
 
     try:
@@ -314,7 +354,7 @@ def _kirim_email_reset(email_tujuan, reset_token):
             server.send_message(msg)
         return True
     except Exception:
-        logger.exception("Gagal mengirim email reset password ke %s", email_tujuan)
+        logger.exception("Failed to send password reset email to %s", email_tujuan)
         return False
 
 
@@ -374,11 +414,11 @@ def _paginasi_query(query):
 
 def _proses_upload_batch(files, user_id, folder=None, tipe="bahan", pesanan_id=None):
     if not files or all(f.filename == "" for f in files):
-        return None, ("Tidak ada file foto yang dikirim.", 400)
+        return None, ("No photo files were sent.", 400)
 
     if len(files) > 20:
         return None, (
-            "Maksimal 20 file per upload. Untuk puluhan foto mentah, silakan gunakan opsi link Google Drive.",
+            "Maximum 20 files per upload. For larger batches, please provide a Google Drive link.",
             400
         )
 
@@ -393,11 +433,11 @@ def _proses_upload_batch(files, user_id, folder=None, tipe="bahan", pesanan_id=N
             info_foto = upload_ke_cloudinary(file_item, user_id=user_id, folder=folder)
             hasil_upload.append(info_foto)
     except Exception:
-        logger.exception("Gagal mengunggah batch foto ke Cloudinary untuk user_id=%s", user_id)
+        logger.exception("Failed to upload photo batch to Cloudinary for user_id=%s", user_id)
         for item in hasil_upload:
             hapus_dari_cloudinary(item["public_id"])
         return None, (
-            "Gagal mengunggah foto ke server penyimpanan. Silakan coba lagi.",
+            "Failed to upload photos to storage. Please try again.",
             502
         )
 
@@ -424,7 +464,7 @@ def wajib_login(f):
         if not auth_header.startswith("Bearer "):
             return jsonify({
                 "status": False,
-                "message": "Token autentikasi tidak ditemukan."
+                "message": "Authentication token not found."
             }), 401
 
         token = auth_header.split(" ", 1)[1].strip()
@@ -436,16 +476,16 @@ def wajib_login(f):
                 algorithms=["HS256"]
             )
             if payload.get("purpose", "auth") != "auth":
-                return jsonify({"status": False, "message": "Token tidak valid."}), 401
+                return jsonify({"status": False, "message": "Invalid token."}), 401
 
             user = db.session.get(User, int(payload["sub"]))
             if not user:
-                return jsonify({"status": False, "message": "Pengguna tidak ditemukan!"}), 401
+                return jsonify({"status": False, "message": "User not found."}), 401
 
         except jwt.ExpiredSignatureError:
-            return jsonify({"status": False, "message": "Sesi telah berakhir!"}), 401
+            return jsonify({"status": False, "message": "Session expired. Please log in again."}), 401
         except (jwt.InvalidTokenError, ValueError):
-            return jsonify({"status": False, "message": "Token tidak valid."}), 401
+            return jsonify({"status": False, "message": "Invalid token."}), 401
 
         return f(user, *args, **kwargs)
     return pembungkus
@@ -458,7 +498,7 @@ def wajib_staff(f):
         if user.role not in ("admin", "editor"):
             return jsonify({
                 "status": False,
-                "message": "Akses ditolak! Hanya admin atau editor yang diizinkan."
+                "message": "Access denied. Only admins or editors are allowed."
             }), 403
         return f(user, *args, **kwargs)
     return pembungkus
@@ -471,42 +511,42 @@ def wajib_admin(f):
         if user.role != "admin":
             return jsonify({
                 "status": False,
-                "message": "Akses ditolak! Hanya admin yang diizinkan."
+                "message": "Access denied. Only admins are allowed."
             }), 403
         return f(user, *args, **kwargs)
     return pembungkus
 
 
-# ======= ERROR HANDLER GLOBAL ======= #
+# ======= GLOBAL ERROR HANDLERS ======= #
 
 def _register_error_handlers(app):
     @app.errorhandler(404)
     def tidak_ditemukan(e):
-        return jsonify({"status": False, "message": "Endpoint tidak ditemukan."}), 404
+        return jsonify({"status": False, "message": "Endpoint not found."}), 404
 
     @app.errorhandler(405)
     def metode_salah(e):
-        return jsonify({"status": False, "message": "Metode HTTP tidak diizinkan."}), 405
+        return jsonify({"status": False, "message": "HTTP method not allowed."}), 405
 
     @app.errorhandler(413)
     def file_terlalu_besar(e):
         return jsonify({
             "status": False,
-            "message": "Total ukuran upload melebihi batas maksimal 55 MB dalam satu kali kirim."
+            "message": "Total upload size exceeds the 55 MB request limit."
         }), 413
 
     @app.errorhandler(429)
     def terlalu_banyak_request(e):
         return jsonify({
             "status": False,
-            "message": "Terlalu banyak permintaan. Silakan coba lagi beberapa saat."
+            "message": "Too many requests. Please try again in a moment."
         }), 429
 
 
 # ======= ROUTES ======= #
 
 def _register_routes(app):
-    # --- PUBLIK --- #
+    # --- PUBLIC --- #
 
     @app.route("/", methods=["GET"])
     def beranda():
@@ -520,7 +560,7 @@ def _register_routes(app):
                 return send_from_directory(fdir, "index.html")
         return jsonify({
             "status": "online",
-            "aplikasi": "SESIFOTO API",
+            "aplikasi": "Rupa Studio API",
             "versi": "1.2"
         }), 200
 
@@ -528,7 +568,7 @@ def _register_routes(app):
     def cekstatus():
         return jsonify({
             "status": "online",
-            "aplikasi": "SESIFOTO API",
+            "aplikasi": "Rupa Studio API",
             "versi": "1.2"
         }), 200
 
@@ -550,16 +590,17 @@ def _register_routes(app):
         no_wa = str(data.get("no_wa", "")).strip() or None
 
         if len(nama) < 2:
-            return jsonify({"status": False, "message": "Nama minimal 2 karakter."}), 400
+            return jsonify({"status": False, "message": "Name must be at least 2 characters."}), 400
         if not re.match(r"^\S+@\S+\.\S+$", email):
-            return jsonify({"status": False, "message": "Format email tidak valid."}), 400
-        if len(password) < 8:
-            return jsonify({"status": False, "message": "Password minimal 8 karakter."}), 400
+            return jsonify({"status": False, "message": "Enter a valid email address."}), 400
+        pw_err = _validasi_password_kuat(password, "Password")
+        if pw_err:
+            return jsonify({"status": False, "message": pw_err}), 400
         if no_wa and not re.match(r"^[0-9+\-\s]{8,20}$", no_wa):
-            return jsonify({"status": False, "message": "Format nomor WhatsApp tidak valid."}), 400
+            return jsonify({"status": False, "message": "Invalid phone number format."}), 400
 
         if User.query.filter_by(email=email).first():
-            return jsonify({"status": False, "message": "Email sudah terdaftar."}), 409
+            return jsonify({"status": False, "message": "This email is already registered."}), 409
 
         hashed = bcrypt.generate_password_hash(password).decode("utf-8")
         user_baru = User(
@@ -575,7 +616,7 @@ def _register_routes(app):
 
         return jsonify({
             "status": True,
-            "message": "Pendaftaran berhasil!",
+            "message": "Account created successfully.",
             "token": token,
             "user": user_baru.to_dict()
         }), 201
@@ -589,7 +630,7 @@ def _register_routes(app):
 
         user = User.query.filter_by(email=email).first()
         if not user or not bcrypt.check_password_hash(user.password_hash, password):
-            return jsonify({"status": False, "message": "Email atau password salah!"}), 401
+            return jsonify({"status": False, "message": "Wrong email or password."}), 401
 
         token = _buat_token(user.id)
         return jsonify({
@@ -605,12 +646,12 @@ def _register_routes(app):
         email = str(data.get("email", "")).strip().lower()
 
         if not re.match(r"^\S+@\S+\.\S+$", email):
-            return jsonify({"status": False, "message": "Format email tidak valid."}), 400
+            return jsonify({"status": False, "message": "Enter a valid email address."}), 400
 
         user = User.query.filter_by(email=email).first()
         resp = {
             "status": True,
-            "message": "Jika email terdaftar, instruksi reset password telah dikirim."
+            "message": "If this email is registered, password reset instructions have been sent."
         }
         if user:
             reset_token = _buat_token(user.id, purpose="reset_password", hours=0.25)
@@ -628,9 +669,10 @@ def _register_routes(app):
         password_baru = str(data.get("password_baru", ""))
 
         if not token:
-            return jsonify({"status": False, "message": "Token reset wajib diisi."}), 400
-        if len(password_baru) < 8:
-            return jsonify({"status": False, "message": "Password baru minimal 8 karakter."}), 400
+            return jsonify({"status": False, "message": "Reset token is required."}), 400
+        pw_err = _validasi_password_kuat(password_baru, "New password")
+        if pw_err:
+            return jsonify({"status": False, "message": pw_err}), 400
 
         try:
             payload = jwt.decode(
@@ -639,19 +681,19 @@ def _register_routes(app):
                 algorithms=["HS256"]
             )
             if payload.get("purpose") != "reset_password":
-                return jsonify({"status": False, "message": "Token reset tidak valid."}), 400
+                return jsonify({"status": False, "message": "Invalid reset token."}), 400
             user = db.session.get(User, int(payload["sub"]))
             if not user:
-                return jsonify({"status": False, "message": "Pengguna tidak ditemukan."}), 404
+                return jsonify({"status": False, "message": "User not found."}), 404
         except jwt.ExpiredSignatureError:
-            return jsonify({"status": False, "message": "Token reset sudah kedaluwarsa."}), 400
+            return jsonify({"status": False, "message": "Reset token has expired."}), 400
         except (jwt.InvalidTokenError, ValueError):
-            return jsonify({"status": False, "message": "Token reset tidak valid."}), 400
+            return jsonify({"status": False, "message": "Invalid reset token."}), 400
 
         user.password_hash = bcrypt.generate_password_hash(password_baru).decode("utf-8")
         db.session.commit()
 
-        return jsonify({"status": True, "message": "Password berhasil direset."}), 200
+        return jsonify({"status": True, "message": "Password reset successfully."}), 200
 
     @app.route("/api/midtrans/webhook", methods=["POST"])
     def midtrans_webhook():
@@ -669,25 +711,25 @@ def _register_routes(app):
         signature_asli = hashlib.sha512(bahan_hash).hexdigest()
 
         if not hmac.compare_digest(signature_asli, signature_client):
-            logger.warning("Signature webhook Midtrans tidak valid untuk order_id=%s", order_id)
-            return jsonify({"status": False, "message": "Signature tidak valid!"}), 403
+            logger.warning("Invalid Midtrans webhook signature for order_id=%s", order_id)
+            return jsonify({"status": False, "message": "Invalid signature."}), 403
 
         pesanan = Pesanan.query.filter_by(order_id=order_id).first()
         if not pesanan:
-            return jsonify({"status": False, "message": "Pesanan tidak ditemukan."}), 404
+            return jsonify({"status": False, "message": "Order not found."}), 404
 
         try:
             nominal = float(total_harga)
             if not math.isfinite(nominal) or int(nominal) != pesanan.total_harga:
-                return jsonify({"status": False, "message": "Format tidak valid!"}), 400
+                return jsonify({"status": False, "message": "Invalid amount."}), 400
         except (ValueError, OverflowError, TypeError):
-            return jsonify({"status": False, "message": "Format tidak valid!"}), 400
+            return jsonify({"status": False, "message": "Invalid amount."}), 400
 
         _terapkan_status_midtrans(pesanan, status_transaksi, fraud_status)
 
-        return jsonify({"status": True, "message": "Notifikasi webhook diproses."}), 200
+        return jsonify({"status": True, "message": "Webhook notification processed."}), 200
 
-    # --- PROFIL & AKUN --- #
+    # --- PROFILE & ACCOUNT --- #
 
     @app.route("/api/profil", methods=["GET"])
     @wajib_login
@@ -702,29 +744,29 @@ def _register_routes(app):
         if "nama" in data:
             nama = str(data.get("nama", "")).strip()
             if len(nama) < 2:
-                return jsonify({"status": False, "message": "Nama minimal 2 karakter."}), 400
+                return jsonify({"status": False, "message": "Name must be at least 2 characters."}), 400
             user.nama = nama
 
         if "email" in data:
             email_baru = str(data.get("email", "")).strip().lower()
             if not re.match(r"^[^\s@]+@[^\s@]+\.[^\s@]+$", email_baru):
-                return jsonify({"status": False, "message": "Format email tidak valid."}), 400
+                return jsonify({"status": False, "message": "Enter a valid email address."}), 400
             if email_baru != user.email:
                 ada = User.query.filter_by(email=email_baru).first()
                 if ada and ada.id != user.id:
-                    return jsonify({"status": False, "message": "Email sudah digunakan akun lain."}), 409
+                    return jsonify({"status": False, "message": "This email is already in use by another account."}), 409
                 user.email = email_baru
 
         if "no_wa" in data:
             no_wa = str(data.get("no_wa") or "").strip() or None
             if no_wa and not re.match(r"^[0-9+\-\s]{8,20}$", no_wa):
-                return jsonify({"status": False, "message": "Format nomor WhatsApp tidak valid."}), 400
+                return jsonify({"status": False, "message": "Invalid phone number format."}), 400
             user.no_wa = no_wa
 
         db.session.commit()
         return jsonify({
             "status": True,
-            "message": "Profil berhasil diperbarui.",
+            "message": "Profile updated successfully.",
             "user": user.to_dict()
         }), 200
 
@@ -749,7 +791,7 @@ def _register_routes(app):
         db.session.delete(user)
         db.session.commit()
 
-        return jsonify({"status": True, "message": "Akun dan seluruh riwayat pesanan berhasil dihapus."}), 200
+        return jsonify({"status": True, "message": "Account and order history deleted."}), 200
 
     @app.route("/api/password", methods=["PATCH"])
     @wajib_login
@@ -759,16 +801,17 @@ def _register_routes(app):
         password_baru = str(data.get("password_baru", ""))
 
         if not bcrypt.check_password_hash(user.password_hash, password_lama):
-            return jsonify({"status": False, "message": "Password lama tidak sesuai."}), 400
-        if len(password_baru) < 8:
-            return jsonify({"status": False, "message": "Password baru minimal 8 karakter."}), 400
+            return jsonify({"status": False, "message": "Current password is incorrect."}), 400
+        pw_err = _validasi_password_kuat(password_baru, "New password")
+        if pw_err:
+            return jsonify({"status": False, "message": pw_err}), 400
 
         user.password_hash = bcrypt.generate_password_hash(password_baru).decode("utf-8")
         db.session.commit()
 
-        return jsonify({"status": True, "message": "Password berhasil diubah."}), 200
+        return jsonify({"status": True, "message": "Password updated."}), 200
 
-    # --- UPLOAD & HAPUS FOTO (CLOUDINARY) --- #
+    # --- UPLOAD & DELETE PHOTOS (CLOUDINARY) --- #
 
     @app.route("/api/upload", methods=["POST"])
     @limiter.limit("20 per minute")
@@ -781,7 +824,7 @@ def _register_routes(app):
 
         return jsonify({
             "status": True,
-            "message": f"{len(hasil_upload)} foto berhasil diunggah.",
+            "message": f"{len(hasil_upload)} photo(s) uploaded successfully.",
             "data": hasil_upload
         }), 201
 
@@ -792,28 +835,28 @@ def _register_routes(app):
         public_id = str(data.get("public_id", "")).strip()
 
         if not public_id:
-            return jsonify({"status": False, "message": "Parameter public_id wajib diisi."}), 400
+            return jsonify({"status": False, "message": "Parameter public_id is required."}), 400
 
         prefix_sah = f"sesifoto/bahan/user_{user.id}/"
         if not _validasi_public_id_aman(public_id, prefix_sah):
             return jsonify({
                 "status": False,
-                "message": "Kamu tidak memiliki izin untuk menghapus file ini."
+                "message": "You do not have permission to delete this file."
             }), 403
 
         berhasil = hapus_dari_cloudinary(public_id)
         if not berhasil:
             return jsonify({
                 "status": False,
-                "message": "File tidak ditemukan di penyimpanan atau sudah dihapus."
+                "message": "File not found in storage or already deleted."
             }), 404
 
         UploadedFile.query.filter_by(public_id=public_id).delete()
         db.session.commit()
 
-        return jsonify({"status": True, "message": "Foto berhasil dihapus."}), 200
+        return jsonify({"status": True, "message": "Photo deleted successfully."}), 200
 
-    # --- PESANAN PELANGGAN --- #
+    # --- CUSTOMER ORDERS --- #
 
     @app.route("/api/pesanan", methods=["POST"])
     @wajib_login
@@ -828,62 +871,60 @@ def _register_routes(app):
 
         jasa = Jasa.query.filter_by(slug=slug_jasa, aktif=True).first()
         if not jasa:
-            return jsonify({"status": False, "message": "Jasa tidak ditemukan atau tidak tersedia."}), 404
+            return jsonify({"status": False, "message": "Service not found or unavailable."}), 404
 
         if gaya and len(gaya) > 255:
-            return jsonify({"status": False, "message": "Gaya pesanan maksimal 255 karakter."}), 400
-        if not gaya and not isinstance(photos, list):
-            return jsonify({"status": False, "message": "Format daftar foto tidak valid."}), 400
+            return jsonify({"status": False, "message": "Order style must be 255 characters or less."}), 400
         if not isinstance(photos, list):
-            return jsonify({"status": False, "message": "Format daftar foto tidak valid."}), 400
+            return jsonify({"status": False, "message": "Invalid photo list format."}), 400
 
         addons_unik = []
         if addons_raw is not None:
             if not isinstance(addons_raw, list):
-                return jsonify({"status": False, "message": "Format add-ons tidak valid."}), 400
+                return jsonify({"status": False, "message": "Invalid add-ons format."}), 400
             allowed_addons = SERVICE_ADDONS.get(jasa.slug, set())
             for item in addons_raw:
                 k = str(item).strip().lower()
                 if k not in ADDON_PRICES:
-                    return jsonify({"status": False, "message": f"Add-on '{k}' tidak valid."}), 400
+                    return jsonify({"status": False, "message": f"Add-on '{k}' is not valid."}), 400
                 if k not in allowed_addons:
-                    return jsonify({"status": False, "message": f"Add-on '{k}' tidak tersedia untuk layanan ini."}), 400
+                    return jsonify({"status": False, "message": f"Add-on '{k}' is not available for this service."}), 400
                 if k not in addons_unik:
                     addons_unik.append(k)
 
         if len(catatan) > 1000:
-            return jsonify({"status": False, "message": "Catatan detail pesanan maksimal 1000 karakter."}), 400
+            return jsonify({"status": False, "message": "Order notes must be 1000 characters or less."}), 400
         if not gaya and len(photos) == 0 and len(catatan) < 5:
-            return jsonify({"status": False, "message": "Catatan detail pesanan minimal 5 karakter."}), 400
+            return jsonify({"status": False, "message": "Order notes must be at least 5 characters."}), 400
 
         prefix_sah = f"sesifoto/bahan/user_{user.id}/"
         photos_bersih = []
         public_ids = []
         for item in photos:
             if not isinstance(item, dict):
-                return jsonify({"status": False, "message": "Item foto tidak valid."}), 400
+                return jsonify({"status": False, "message": "Invalid photo item."}), 400
             s_url = str(item.get("secure_url", "")).strip()
             p_id = str(item.get("public_id", "")).strip()
             if not s_url.startswith("https://res.cloudinary.com/") or not _validasi_public_id_aman(p_id, prefix_sah):
-                return jsonify({"status": False, "message": "Metadata foto Cloudinary tidak valid."}), 400
+                return jsonify({"status": False, "message": "Invalid Cloudinary photo metadata."}), 400
             photos_bersih.append({"secure_url": s_url, "public_id": p_id})
             public_ids.append(p_id)
 
         if drive_link and not drive_link.startswith(("http://", "https://")):
-            return jsonify({"status": False, "message": "Link Google Drive harus berupa URL valid (http/https)."}), 400
+            return jsonify({"status": False, "message": "Google Drive link must be a valid http/https URL."}), 400
 
         if len(photos_bersih) == 0 and not drive_link:
             return jsonify({
                 "status": False,
-                "message": "Wajib mengunggah minimal 1 foto atau menyertakan link Google Drive."
+                "message": "Please upload at least 1 photo or provide a Google Drive link."
             }), 400
 
         try:
             jumlah_foto = int(data.get("jumlah_foto") or len(photos_bersih) or 1)
         except (TypeError, ValueError):
-            return jsonify({"status": False, "message": "Jumlah foto tidak valid."}), 400
+            return jsonify({"status": False, "message": "Invalid photo count."}), 400
         if jumlah_foto < 1 or jumlah_foto > 100:
-            return jsonify({"status": False, "message": "Jumlah foto minimal 1 dan maksimal 100."}), 400
+            return jsonify({"status": False, "message": "Photo count must be between 1 and 100."}), 400
         if len(photos_bersih) > 0:
             jumlah_foto = len(photos_bersih)
 
@@ -918,7 +959,7 @@ def _register_routes(app):
 
         return jsonify({
             "status": True,
-            "message": "Pesanan jasa berhasil dibuat.",
+            "message": "Order created successfully.",
             "data": pesanan_baru.to_dict()
         }), 201
 
@@ -959,7 +1000,7 @@ def _register_routes(app):
         pesanan = query.first()
 
         if not pesanan:
-            return jsonify({"status": False, "message": "Pesanan tidak ditemukan."}), 404
+            return jsonify({"status": False, "message": "Order not found."}), 404
 
         return jsonify({"status": True, "data": pesanan.to_dict()}), 200
 
@@ -968,12 +1009,12 @@ def _register_routes(app):
     def batal_pesanan(user, order_id):
         pesanan = Pesanan.query.filter_by(order_id=order_id, user_id=user.id).first()
         if not pesanan:
-            return jsonify({"status": False, "message": "Pesanan tidak ditemukan."}), 404
+            return jsonify({"status": False, "message": "Order not found."}), 404
 
         if pesanan.status_pembayaran != "belum_bayar" or pesanan.status_pengerjaan != "menunggu_pembayaran":
             return jsonify({
                 "status": False,
-                "message": "Pesanan yang sudah dibayar, diproses, atau dibatalkan tidak dapat dibatalkan."
+                "message": "Orders that are already paid, in progress, or cancelled cannot be cancelled."
             }), 400
 
         if pesanan.snap_token:
@@ -989,7 +1030,7 @@ def _register_routes(app):
                     timeout=10
                 )
             except Exception:
-                logger.warning("Gagal mengirim pembatalan ke Midtrans untuk order_id=%s", order_id)
+                logger.warning("Failed to send cancellation to Midtrans for order_id=%s", order_id)
 
         pesanan.status_pembayaran = "gagal"
         pesanan.status_pengerjaan = "dibatalkan"
@@ -997,7 +1038,7 @@ def _register_routes(app):
 
         return jsonify({
             "status": True,
-            "message": "Pesanan berhasil dibatalkan.",
+            "message": "Order cancelled successfully.",
             "data": pesanan.to_dict()
         }), 200
 
@@ -1012,15 +1053,15 @@ def _register_routes(app):
             .first()
         )
         if not pesanan:
-            return jsonify({"status": False, "message": "Pesanan tidak ditemukan."}), 404
+            return jsonify({"status": False, "message": "Order not found."}), 404
 
         if pesanan.status_pembayaran == "lunas":
-            return jsonify({"status": False, "message": "Pesanan sudah lunas."}), 400
+            return jsonify({"status": False, "message": "Order is already paid."}), 400
 
         if pesanan.status_pembayaran in ("gagal", "kedaluwarsa") or pesanan.status_pengerjaan == "dibatalkan":
             return jsonify({
                 "status": False,
-                "message": "Pesanan sudah dibatalkan atau kedaluwarsa. Silakan buat pesanan baru."
+                "message": "This order was cancelled or expired. Please create a new order."
             }), 400
 
         body = request.get_json(silent=True) or {}
@@ -1069,25 +1110,25 @@ def _register_routes(app):
                 hasil = res.json()
 
                 if res.status_code not in (200, 201) or str(hasil.get("status_code", "")) not in ("200", "201", ""):
-                    logger.error("Midtrans Core QRIS error (%s) untuk %s: %s", res.status_code, order_id, hasil)
+                    logger.error("Midtrans Core QRIS error (%s) for %s: %s", res.status_code, order_id, hasil)
                     return jsonify({
                         "status": False,
-                        "message": hasil.get("status_message") or "Gagal membuat tagihan QRIS.",
+                        "message": hasil.get("status_message") or "Could not create QRIS charge.",
                         "detail": hasil.get("error_messages", [])
                     }), 502
 
             except requests.RequestException:
-                logger.exception("Koneksi ke Midtrans Core API gagal untuk order_id=%s", order_id)
-                return jsonify({"status": False, "message": "Koneksi terputus. Silakan coba lagi."}), 504
+                logger.exception("Connection to Midtrans Core API failed for order_id=%s", order_id)
+                return jsonify({"status": False, "message": "Connection timed out. Please try again."}), 504
             except ValueError:
-                logger.exception("Respons JSON Midtrans Core API tidak valid untuk order_id=%s", order_id)
-                return jsonify({"status": False, "message": "Respons pembayaran tidak valid."}), 502
+                logger.exception("Invalid JSON response from Midtrans Core API for order_id=%s", order_id)
+                return jsonify({"status": False, "message": "Invalid payment gateway response."}), 502
 
             actions = hasil.get("actions") or []
             qr_url = next((a.get("url") for a in actions if a.get("name") == "generate-qr-code"), None)
             if not qr_url:
-                logger.error("Midtrans Core QRIS tidak mengembalikan generate-qr-code untuk %s: %s", order_id, hasil)
-                return jsonify({"status": False, "message": "QR Code QRIS tidak tersedia dari Midtrans."}), 502
+                logger.error("Midtrans Core QRIS did not return generate-qr-code for %s: %s", order_id, hasil)
+                return jsonify({"status": False, "message": "QRIS QR code unavailable from Midtrans."}), 502
 
             pesanan.snap_token = "qris"
             pesanan.redirect_url = qr_url
@@ -1142,19 +1183,19 @@ def _register_routes(app):
             hasil = res.json()
 
             if res.status_code not in (200, 201):
-                logger.error("Midtrans Snap error (%s) untuk %s: %s", res.status_code, order_id, hasil)
+                logger.error("Midtrans Snap error (%s) for %s: %s", res.status_code, order_id, hasil)
                 return jsonify({
                     "status": False,
-                    "message": "Gagal membuat tagihan pembayaran.",
+                    "message": "Could not create payment invoice.",
                     "detail": hasil.get("error_messages", [])
                 }), 502
 
         except requests.RequestException:
-            logger.exception("Koneksi ke Midtrans gagal saat membuat snap token order_id=%s", order_id)
-            return jsonify({"status": False, "message": "Koneksi terputus. Silakan coba lagi."}), 504
+            logger.exception("Connection to Midtrans failed while creating Snap token order_id=%s", order_id)
+            return jsonify({"status": False, "message": "Connection timed out. Please try again."}), 504
         except ValueError:
-            logger.exception("Respons JSON Midtrans tidak valid untuk order_id=%s", order_id)
-            return jsonify({"status": False, "message": "Respons pembayaran tidak valid."}), 502
+            logger.exception("Invalid JSON response from Midtrans for order_id=%s", order_id)
+            return jsonify({"status": False, "message": "Invalid payment gateway response."}), 502
 
         pesanan.snap_token = hasil["token"]
         pesanan.redirect_url = hasil["redirect_url"]
@@ -1176,12 +1217,12 @@ def _register_routes(app):
         pesanan = query.first()
 
         if not pesanan:
-            return jsonify({"status": False, "message": "Pesanan tidak ditemukan."}), 404
+            return jsonify({"status": False, "message": "Order not found."}), 404
 
         if pesanan.status_pembayaran == "lunas":
             return jsonify({
                 "status": True,
-                "message": "Pesanan sudah lunas.",
+                "message": "Order is already paid.",
                 "data": pesanan.to_dict()
             }), 200
 
@@ -1197,22 +1238,22 @@ def _register_routes(app):
             )
             hasil = res.json()
         except requests.RequestException:
-            logger.exception("Gagal cek status Midtrans untuk order_id=%s", order_id)
-            return jsonify({"status": False, "message": "Gagal menghubungi gateway pembayaran."}), 504
+            logger.exception("Failed to check Midtrans status for order_id=%s", order_id)
+            return jsonify({"status": False, "message": "Could not reach payment gateway."}), 504
         except ValueError:
-            return jsonify({"status": False, "message": "Respons gateway pembayaran tidak valid."}), 502
+            return jsonify({"status": False, "message": "Invalid payment gateway response."}), 502
 
         if res.status_code == 404 or hasil.get("status_code") == "404":
             return jsonify({
                 "status": True,
-                "message": "Transaksi belum dibuat di Midtrans.",
+                "message": "Transaction has not been created on Midtrans yet.",
                 "data": pesanan.to_dict()
             }), 200
 
         if res.status_code not in (200, 201):
             return jsonify({
                 "status": False,
-                "message": "Gagal memeriksa status pembayaran.",
+                "message": "Failed to check payment status.",
                 "detail": hasil.get("status_message")
             }), 502
 
@@ -1222,11 +1263,11 @@ def _register_routes(app):
 
         return jsonify({
             "status": True,
-            "message": "Status pembayaran berhasil disinkronkan.",
+            "message": "Payment status synchronized.",
             "data": pesanan.to_dict()
         }), 200
 
-    # --- PANEL ADMIN / EDITOR --- #
+    # --- ADMIN / EDITOR PANEL --- #
 
     @app.route("/api/admin/pesanan", methods=["GET"])
     @wajib_staff
@@ -1271,7 +1312,7 @@ def _register_routes(app):
     def update_status_pesanan(user, order_id):
         pesanan = Pesanan.query.filter_by(order_id=order_id).first()
         if not pesanan:
-            return jsonify({"status": False, "message": "Pesanan tidak ditemukan."}), 404
+            return jsonify({"status": False, "message": "Order not found."}), 404
 
         data = request.get_json(silent=True) or {}
         status_baru = data.get("status_pengerjaan")
@@ -1281,37 +1322,37 @@ def _register_routes(app):
         status_valid = ["menunggu_pembayaran", "antrean", "diproses", "selesai", "dibatalkan"]
         if status_baru:
             if status_baru not in status_valid:
-                return jsonify({"status": False, "message": "Status pengerjaan tidak valid."}), 400
+                return jsonify({"status": False, "message": "Invalid order status."}), 400
             if status_baru in ("antrean", "diproses", "selesai") and pesanan.status_pembayaran != "lunas":
                 return jsonify({
                     "status": False,
-                    "message": "Pesanan belum lunas, tidak bisa diproses atau diselesaikan."
+                    "message": "Unpaid orders cannot be processed or completed."
                 }), 400
             pesanan.status_pengerjaan = status_baru
 
         if result_url is not None:
             result_url = str(result_url).strip()
             if result_url and not result_url.startswith(("http://", "https://")):
-                return jsonify({"status": False, "message": "result_url harus diawali http:// atau https://."}), 400
+                return jsonify({"status": False, "message": "result_url must start with http:// or https://."}), 400
             pesanan.result_url = result_url or None
 
         if result_drive_link is not None:
             result_drive_link = str(result_drive_link).strip()
             if result_drive_link and not result_drive_link.startswith(("http://", "https://")):
-                return jsonify({"status": False, "message": "result_drive_link harus diawali http:// atau https://."}), 400
+                return jsonify({"status": False, "message": "result_drive_link must start with http:// or https://."}), 400
             pesanan.result_drive_link = result_drive_link or None
 
         if pesanan.status_pengerjaan == "selesai" and not (pesanan.result_url or pesanan.result_drive_link):
             return jsonify({
                 "status": False,
-                "message": "Wajib menyertakan result_url atau result_drive_link sebelum menandai pesanan selesai."
+                "message": "Please upload edited photos or provide a result Drive link before marking completed."
             }), 400
 
         db.session.commit()
 
         return jsonify({
             "status": True,
-            "message": "Pesanan berhasil diperbarui.",
+            "message": "Order updated successfully.",
             "data": pesanan.to_dict()
         }), 200
 
@@ -1320,7 +1361,7 @@ def _register_routes(app):
     def upload_hasil_pesanan(user, order_id):
         pesanan = Pesanan.query.filter_by(order_id=order_id).first()
         if not pesanan:
-            return jsonify({"status": False, "message": "Pesanan tidak ditemukan."}), 404
+            return jsonify({"status": False, "message": "Order not found."}), 404
 
         files = request.files.getlist("files") or request.files.getlist("photos")
         hasil_upload, err = _proses_upload_batch(
@@ -1341,7 +1382,7 @@ def _register_routes(app):
 
         return jsonify({
             "status": True,
-            "message": f"{len(hasil_upload)} file hasil berhasil diunggah.",
+            "message": f"{len(hasil_upload)} result file(s) uploaded successfully.",
             "data": hasil_upload,
             "pesanan": pesanan.to_dict()
         }), 201
@@ -1351,12 +1392,12 @@ def _register_routes(app):
     def hapus_hasil_pesanan(user, order_id):
         pesanan = Pesanan.query.filter_by(order_id=order_id).first()
         if not pesanan:
-            return jsonify({"status": False, "message": "Pesanan tidak ditemukan."}), 404
+            return jsonify({"status": False, "message": "Order not found."}), 404
 
         data = request.get_json(silent=True) or {}
         public_id = str(data.get("public_id", "")).strip()
         if not public_id:
-            return jsonify({"status": False, "message": "Parameter public_id wajib diisi."}), 400
+            return jsonify({"status": False, "message": "Parameter public_id is required."}), 400
 
         file_row = UploadedFile.query.filter_by(
             pesanan_id=pesanan.id,
@@ -1364,7 +1405,7 @@ def _register_routes(app):
             tipe="hasil"
         ).first()
         if not file_row:
-            return jsonify({"status": False, "message": "File hasil tidak ditemukan pada pesanan ini."}), 404
+            return jsonify({"status": False, "message": "Result file not found on this order."}), 404
 
         hapus_dari_cloudinary(public_id)
         db.session.delete(file_row)
@@ -1384,7 +1425,7 @@ def _register_routes(app):
 
         return jsonify({
             "status": True,
-            "message": "File hasil berhasil dihapus.",
+            "message": "Edited photo removed.",
             "pesanan": pesanan.to_dict()
         }), 200
 
@@ -1434,7 +1475,7 @@ def _register_routes(app):
 
         return jsonify({"status": True, "data": hasil}), 200
 
-    # --- MANAJEMEN JASA & STAFF (KHUSUS ADMIN) --- #
+    # --- SERVICE & STAFF MANAGEMENT (ADMIN ONLY) --- #
 
     @app.route("/api/admin/jasa", methods=["GET"])
     @wajib_admin
@@ -1454,15 +1495,15 @@ def _register_routes(app):
         aktif = bool(data.get("aktif", True))
 
         if not re.match(r"^[a-z0-9-]+$", slug):
-            return jsonify({"status": False, "message": "Slug hanya boleh huruf kecil, angka, dan tanda hubung."}), 400
+            return jsonify({"status": False, "message": "Slug can only contain lowercase letters, numbers, and hyphens."}), 400
         if len(nama) < 3 or len(deskripsi) < 5:
-            return jsonify({"status": False, "message": "Nama (min 3) dan deskripsi (min 5) wajib diisi."}), 400
+            return jsonify({"status": False, "message": "Name (min 3 chars) and description (min 5 chars) are required."}), 400
         if not isinstance(harga, int) or harga <= 0:
-            return jsonify({"status": False, "message": "Harga harus berupa bilangan bulat positif."}), 400
+            return jsonify({"status": False, "message": "Price must be a positive integer."}), 400
         if not isinstance(estimasi_hari, int) or estimasi_hari <= 0:
-            return jsonify({"status": False, "message": "Estimasi hari harus bilangan bulat positif."}), 400
+            return jsonify({"status": False, "message": "Estimated days must be a positive integer."}), 400
         if Jasa.query.filter_by(slug=slug).first():
-            return jsonify({"status": False, "message": "Slug jasa sudah digunakan."}), 409
+            return jsonify({"status": False, "message": "Service slug is already in use."}), 409
 
         jasa_baru = Jasa(
             slug=slug,
@@ -1477,7 +1518,7 @@ def _register_routes(app):
 
         return jsonify({
             "status": True,
-            "message": "Jasa berhasil ditambahkan.",
+            "message": "Service created successfully.",
             "data": jasa_baru.to_dict()
         }), 201
 
@@ -1486,26 +1527,26 @@ def _register_routes(app):
     def ubah_jasa(user, jasa_id):
         jasa = db.session.get(Jasa, jasa_id)
         if not jasa:
-            return jsonify({"status": False, "message": "Jasa tidak ditemukan."}), 404
+            return jsonify({"status": False, "message": "Service not found."}), 404
 
         data = request.get_json(silent=True) or {}
         if "nama" in data:
             nama = str(data["nama"]).strip()
             if len(nama) < 3:
-                return jsonify({"status": False, "message": "Nama jasa minimal 3 karakter."}), 400
+                return jsonify({"status": False, "message": "Service name must be at least 3 characters."}), 400
             jasa.nama = nama
         if "deskripsi" in data:
             deskripsi = str(data["deskripsi"]).strip()
             if len(deskripsi) < 5:
-                return jsonify({"status": False, "message": "Deskripsi minimal 5 karakter."}), 400
+                return jsonify({"status": False, "message": "Description must be at least 5 characters."}), 400
             jasa.deskripsi = deskripsi
         if "harga" in data:
             if not isinstance(data["harga"], int) or data["harga"] <= 0:
-                return jsonify({"status": False, "message": "Harga harus bilangan bulat positif."}), 400
+                return jsonify({"status": False, "message": "Price must be a positive integer."}), 400
             jasa.harga = data["harga"]
         if "estimasi_hari" in data:
             if not isinstance(data["estimasi_hari"], int) or data["estimasi_hari"] <= 0:
-                return jsonify({"status": False, "message": "Estimasi hari harus bilangan bulat positif."}), 400
+                return jsonify({"status": False, "message": "Estimated days must be a positive integer."}), 400
             jasa.estimasi_hari = data["estimasi_hari"]
         if "aktif" in data:
             jasa.aktif = bool(data["aktif"])
@@ -1513,7 +1554,7 @@ def _register_routes(app):
         db.session.commit()
         return jsonify({
             "status": True,
-            "message": "Jasa berhasil diperbarui.",
+            "message": "Service updated successfully.",
             "data": jasa.to_dict()
         }), 200
 
@@ -1522,20 +1563,20 @@ def _register_routes(app):
     def hapus_jasa(user, jasa_id):
         jasa = db.session.get(Jasa, jasa_id)
         if not jasa:
-            return jsonify({"status": False, "message": "Jasa tidak ditemukan."}), 404
+            return jsonify({"status": False, "message": "Service not found."}), 404
 
         if Pesanan.query.filter_by(jasa_id=jasa.id).first():
             jasa.aktif = False
             db.session.commit()
             return jsonify({
                 "status": True,
-                "message": "Jasa sudah memiliki riwayat pesanan sehingga dinonaktifkan (soft delete).",
+                "message": "Service has existing order history and was deactivated (soft delete).",
                 "data": jasa.to_dict()
             }), 200
 
         db.session.delete(jasa)
         db.session.commit()
-        return jsonify({"status": True, "message": "Jasa berhasil dihapus permanen."}), 200
+        return jsonify({"status": True, "message": "Service deleted permanently."}), 200
 
     @app.route("/api/admin/staff", methods=["POST"])
     @wajib_admin
@@ -1547,9 +1588,9 @@ def _register_routes(app):
         password = str(data.get("password", ""))
 
         if role not in ("admin", "editor"):
-            return jsonify({"status": False, "message": "Role harus 'admin' atau 'editor'."}), 400
+            return jsonify({"status": False, "message": "Role must be 'admin' or 'editor'."}), 400
         if not re.match(r"^\S+@\S+\.\S+$", email):
-            return jsonify({"status": False, "message": "Format email tidak valid."}), 400
+            return jsonify({"status": False, "message": "Enter a valid email address."}), 400
 
         existing = User.query.filter_by(email=email).first()
         if existing:
@@ -1557,15 +1598,18 @@ def _register_routes(app):
             db.session.commit()
             return jsonify({
                 "status": True,
-                "message": f"Role pengguna {email} diperbarui menjadi {role}.",
+                "message": f"User {email} role updated to {role}.",
                 "user": existing.to_dict()
             }), 200
 
-        if len(nama) < 2 or len(password) < 8:
+        if len(nama) < 2:
             return jsonify({
                 "status": False,
-                "message": "Untuk akun baru, nama minimal 2 karakter dan password minimal 8 karakter."
+                "message": "For new accounts, name must be at least 2 characters."
             }), 400
+        pw_err = _validasi_password_kuat(password, "Password")
+        if pw_err:
+            return jsonify({"status": False, "message": pw_err}), 400
 
         staff_baru = User(
             nama=nama,
@@ -1578,7 +1622,7 @@ def _register_routes(app):
 
         return jsonify({
             "status": True,
-            "message": f"Akun {role} berhasil dibuat.",
+            "message": f"{role.capitalize()} account created successfully.",
             "user": staff_baru.to_dict()
         }), 201
 
@@ -1589,7 +1633,7 @@ def _register_routes(app):
         try:
             jam = max(0, int(data.get("jam", 24)))
         except (ValueError, TypeError):
-            return jsonify({"status": False, "message": "Parameter jam tidak valid."}), 400
+            return jsonify({"status": False, "message": "Invalid hours parameter."}), 400
 
         batas_waktu = datetime.now(timezone.utc) - timedelta(hours=jam)
         orphans = UploadedFile.query.filter(
@@ -1606,7 +1650,7 @@ def _register_routes(app):
         db.session.commit()
         return jsonify({
             "status": True,
-            "message": f"{terhapus} file orphan berhasil dibersihkan.",
+            "message": f"{terhapus} orphan file(s) cleaned up.",
             "deleted_count": terhapus
         }), 200
 
@@ -1620,13 +1664,13 @@ def _register_cli(app):
     @click.argument("password")
     @click.option("--role", type=click.Choice(["admin", "editor"]), default="admin")
     def cli_buat_staff(nama, email, password, role):
-        """Membuat atau mempromosikan akun admin/editor."""
+        """Create or promote an admin/editor account."""
         email = email.strip().lower()
         user = User.query.filter_by(email=email).first()
         if user:
             user.role = role
             db.session.commit()
-            click.echo(f"User {email} diperbarui menjadi {role}.")
+            click.echo(f"User {email} updated to {role}.")
             return
         staff = User(
             nama=nama.strip(),
@@ -1636,12 +1680,12 @@ def _register_cli(app):
         )
         db.session.add(staff)
         db.session.commit()
-        click.echo(f"Akun {role} untuk {email} berhasil dibuat.")
+        click.echo(f"{role.capitalize()} account for {email} created.")
 
     @app.cli.command("cleanup-orphan-uploads")
-    @click.option("--jam", default=24, help="Usia minimal file orphan dalam jam.")
+    @click.option("--jam", default=24, help="Minimum orphan file age in hours.")
     def cli_cleanup_orphans(jam):
-        """Menghapus file upload yang tidak pernah dikaitkan ke pesanan."""
+        """Delete uploaded files never attached to an order."""
         batas_waktu = datetime.now(timezone.utc) - timedelta(hours=jam)
         orphans = UploadedFile.query.filter(
             UploadedFile.pesanan_id.is_(None),
@@ -1653,7 +1697,7 @@ def _register_cli(app):
                 db.session.delete(item)
                 terhapus += 1
         db.session.commit()
-        click.echo(f"{terhapus} file orphan berhasil dihapus.")
+        click.echo(f"{terhapus} orphan file(s) deleted.")
 
 
 if os.getenv("SESIFOTO_SKIP_DEFAULT_APP") != "1":
